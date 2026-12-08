@@ -18,6 +18,9 @@ final class SidebarLayout: ObservableObject {
   private static let minimumWidth: CGFloat = 170
   private static let minimumCanvasWidth: CGFloat = 360
 
+  @Published var referenceFilter = ""
+  @Published var showObjectFilters = false
+  @Published var showBoardSearchTypes = false
   @Published private(set) var visible = Set(Sidebar.allCases)
   private var beforeCanvasOnly = Set(Sidebar.allCases)
   @Published private var preferred: [Sidebar: CGFloat] = [.project: 226, .inspector: 262]

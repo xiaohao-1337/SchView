@@ -11,11 +11,15 @@ private func digest(_ path: String) throws -> String {
 }
 
 final class Index {
+  private static let schematicField = 0
+  private static let qualifiedPinField = -1
   private var db: OpaquePointer?
   let model: Schematic
   let cached: Bool
   let spatial: [PageSpatialIndex]
   let tree: PageTree
+  let boardReferences: [String]
+  private let placementsByReference: [String: [Target]]
   private(set) var endpoints: [Int: [Target]] = [:]
 
   private init(_ db: OpaquePointer, _ model: Schematic, cached: Bool) {
@@ -24,6 +28,14 @@ final class Index {
     self.cached = cached
     spatial = model.pages.map(PageSpatialIndex.init)
     tree = PageTree(model.pages)
+    var placements: [String: [Target]] = [:]
+    for (p, page) in model.pages.enumerated() where page.layers != nil {
+      for (i, item) in page.items.enumerated() where item.kind == "footprint" {
+        if let ref = item.ref { placements[ref, default: []].append(Target(page: p, item: i)) }
+      }
+    }
+    placementsByReference = placements
+    boardReferences = placements.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     for (p, page) in model.pages.enumerated() {
       for (i, it) in page.items.enumerated() where it.kind == "pin" {
         if let net = it.net { endpoints[net, default: []].append(Target(page: p, item: i)) }
@@ -43,7 +55,7 @@ final class Index {
     try fm.createDirectory(at: dir, withIntermediateDirectories: true)
     let version = try digest(bin.path)
     let key = fingerprint(
-      Data(["index-4", version, path, root?.path ?? ""].joined(separator: "\u{0}").utf8))
+      Data(["index-6", version, path, root?.path ?? ""].joined(separator: "\u{0}").utf8))
     let target = dir.appendingPathComponent(key + ".sqlite")
     if root == nil, let hit = readCached(target),
       hit.model.files.allSatisfy({ (try? digest($0.key)) == $0.value })
@@ -99,7 +111,7 @@ final class Index {
       guard rename(temp.path, target.path) == 0 else {
         throw SchError(L10n.text("Unable to save the SQLite cache."))
       }
-      guard let published = readCached(target, cached: false) else {
+      guard let published = readCached(target, reusing: (index, data)) else {
         throw SchError(L10n.text("Unable to open the new index."))
       }
       return published
@@ -115,19 +127,29 @@ final class Index {
     }
     return db
   }
-  private static func readCached(_ file: URL, cached: Bool = true) -> Index? {
+  private static func readCached(_ file: URL, reusing build: (index: Index, data: Data)? = nil) -> Index? {
     guard let handle = openReadOnly(file) else { return nil }
     var stmt: OpaquePointer?
     defer { sqlite3_finalize(stmt) }
     guard sqlite3_prepare_v2(handle, "SELECT data FROM model", -1, &stmt, nil) == SQLITE_OK,
-      sqlite3_step(stmt) == SQLITE_ROW, let blob = sqlite3_column_blob(stmt, 0),
-      let model = try? Schematic.decode(
-        Data(bytes: blob, count: Int(sqlite3_column_bytes(stmt, 0))))
+      sqlite3_step(stmt) == SQLITE_ROW, let blob = sqlite3_column_blob(stmt, 0)
     else {
       sqlite3_close_v2(handle)
       return nil
     }
-    return Index(handle, model, cached: cached)
+    let count = Int(sqlite3_column_bytes(stmt, 0))
+    // A concurrent opener can publish a different model between rename and open.
+    if let build, build.data.count == count,
+      build.data.withUnsafeBytes({ memcmp($0.baseAddress!, blob, count) == 0 })
+    {
+      build.index.db = handle
+      return build.index
+    }
+    guard let model = try? Schematic.decode(Data(bytes: blob, count: count)) else {
+      sqlite3_close_v2(handle)
+      return nil
+    }
+    return Index(handle, model, cached: build == nil)
   }
   private func check(_ rc: Int32, _ wanted: Int32 = SQLITE_OK) throws {
     if rc != wanted { throw SchError(L10n.text("Index operation failed (SQLite %@).", String(rc))) }
@@ -135,7 +157,7 @@ final class Index {
   private func exec(_ sql: String) throws { try check(sqlite3_exec(db, sql, nil, nil, nil)) }
   private func build(_ data: Data) throws {
     try exec(
-      "BEGIN; CREATE TABLE model(data BLOB NOT NULL); CREATE TABLE terms(term TEXT NOT NULL, p INTEGER NOT NULL, i INTEGER NOT NULL)"
+      "BEGIN; CREATE TABLE model(data BLOB NOT NULL); CREATE TABLE terms(term TEXT NOT NULL, p INTEGER NOT NULL, i INTEGER NOT NULL, field INTEGER NOT NULL)"
     )
     var payload: OpaquePointer?
     defer { sqlite3_finalize(payload) }
@@ -146,16 +168,38 @@ final class Index {
     try check(sqlite3_step(payload), SQLITE_DONE)
     var row: OpaquePointer?
     defer { sqlite3_finalize(row) }
-    try check(sqlite3_prepare_v2(db, "INSERT INTO terms VALUES(?,?,?)", -1, &row, nil))
+    try check(sqlite3_prepare_v2(db, "INSERT INTO terms VALUES(?,?,?,?)", -1, &row, nil))
     for (p, page) in model.pages.enumerated() {
+      let silk = Set((page.layers ?? []).filter(\.isSilkscreen).map(\.id))
       var wires = Set<Int>()
       let aliases = Set(page.items.filter { $0.kind == "alias" }.compactMap(\.net))
       for (i, it) in page.items.enumerated() {
+        func insert(_ value: String?, field: Int) throws {
+          guard let term = value?.lowercased(), !term.isEmpty else { return }
+          sqlite3_reset(row)
+          try check(sqlite3_bind_text(row, 1, term, -1, sqlCopy))
+          try check(sqlite3_bind_int64(row, 2, Int64(p)))
+          try check(sqlite3_bind_int64(row, 3, Int64(i)))
+          try check(sqlite3_bind_int(row, 4, Int32(field)))
+          try check(sqlite3_step(row), SQLITE_DONE)
+        }
         var terms: [String?]
         switch it.kind {
         case "pin":
           terms = [it.text, it.number, it.number.flatMap { num in it.ref.map { $0 + "." + num } }]
         case "part": terms = [it.ref]
+        case "footprint":
+          try insert(it.text, field: BoardSearchType.symbol.rawValue)
+          continue
+        case "legend":
+          let type: BoardSearchType = it.layer.map(silk.contains) == true ? .silkscreen : .label
+          try insert(it.text, field: type.rawValue)
+          continue
+        case "pad":
+          try insert(it.number, field: BoardSearchType.pin.rawValue)
+          if it.ref != nil, it.number != nil { try insert(it.title, field: Self.qualifiedPinField) }
+          try insert(it.net.flatMap { model.nets[String($0)] }, field: BoardSearchType.net.rawValue)
+          continue
         case "alias", "text": terms = [it.text]
         case "wire":
           guard let n = it.net, !aliases.contains(n), wires.insert(n).inserted else { continue }
@@ -166,32 +210,43 @@ final class Index {
           }
         default: continue
         }
-        for term in Set(terms.compactMap { $0?.lowercased() }).filter({ !$0.isEmpty }) {
-          sqlite3_reset(row)
-          try check(sqlite3_bind_text(row, 1, term, -1, sqlCopy))
-          try check(sqlite3_bind_int64(row, 2, Int64(p)))
-          try check(sqlite3_bind_int64(row, 3, Int64(i)))
-          try check(sqlite3_step(row), SQLITE_DONE)
-        }
+        for term in Set(terms.compactMap { $0 }) { try insert(term, field: Self.schematicField) }
       }
     }
-    try exec("CREATE INDEX terms_by_name ON terms(term); COMMIT")
+    try exec("CREATE INDEX terms_by_field ON terms(field,term); COMMIT")
   }
-  func search(_ query: String) -> [Target] {
+  func search(_ query: String, boardTypes: Set<BoardSearchType> = [.reference]) -> [Target] {
     let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     guard !q.isEmpty else { return [] }
+    var results: [Target] = []
+    var fields = [Self.schematicField]
+    if model.pages.first?.layers != nil {
+      if boardTypes.contains(.reference) {
+        let refs = boardReferences.filter { $0.lowercased().hasPrefix(q) }
+        let exact = refs.filter { $0.lowercased() == q }
+        results = (exact.isEmpty ? refs : exact).flatMap { placementsByReference[$0] ?? [] }
+      }
+      fields = boardTypes.subtracting([.reference]).map(\.rawValue)
+      if boardTypes.contains(.pin), q.contains(".") { fields.append(Self.qualifiedPinField) }
+      guard !fields.isEmpty else { return results }
+    }
+    let fieldList = fields.map(String.init).joined(separator: ",")
     let sql = """
-      SELECT p,i FROM terms WHERE instr(term, ?1)>0 GROUP BY p,i
-      ORDER BY min(CASE WHEN term=?1 THEN 0 WHEN instr(term,?1)=1 THEN 1 ELSE 2 END),p,i
+      SELECT p,i FROM terms WHERE field IN (\(fieldList)) AND instr(term,?1)>0
+      AND (field<>\(Self.qualifiedPinField) OR term=?1 OR
+           (instr(term,?1)=1 AND NOT EXISTS
+             (SELECT 1 FROM terms WHERE field=\(Self.qualifiedPinField) AND term=?1)))
+      GROUP BY p,i
+      ORDER BY min(CASE WHEN term=?1 THEN 0 WHEN instr(term,?1)=1 THEN 1 ELSE 2 END), min(field),p,i
       """
     var stmt: OpaquePointer?
     defer { sqlite3_finalize(stmt) }
-    guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+    guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return results }
     sqlite3_bind_text(stmt, 1, q, -1, sqlCopy)
-    var results: [Target] = []
+    let referenceHits = Set(results)
     while sqlite3_step(stmt) == SQLITE_ROW {
-      results.append(
-        Target(page: Int(sqlite3_column_int64(stmt, 0)), item: Int(sqlite3_column_int64(stmt, 1))))
+      let target = Target(page: Int(sqlite3_column_int64(stmt, 0)), item: Int(sqlite3_column_int64(stmt, 1)))
+      if !referenceHits.contains(target) { results.append(target) }
     }
     return results
   }

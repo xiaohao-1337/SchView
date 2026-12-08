@@ -1,16 +1,16 @@
-
 <h1 align="center">SchView</h1>
 
 <p align="center">
-  <strong>在 Mac 上直接看 OrCAD 和 Altium 原理图，顺着一根线查清它连到了哪里。</strong>
+  <strong>在 Mac 上查原理图连接，按位号或丝印定位 Allegro PCB 上的器件。</strong>
 </p>
 
 <p align="center">
-  OrCAD Capture (<code>.DSN</code>) · Altium Designer (<code>.PrjPcb</code> / <code>.SchDoc</code>) · 本地离线只读 · 简体中文 / English
+  OrCAD Capture (<code>.DSN</code>) · Altium Designer (<code>.PrjPcb</code> / <code>.SchDoc</code>) · Cadence Allegro (<code>.brd</code>) · 本地离线只读 · 简体中文 / English
 </p>
 
 <p align="center">
   <a href="#平时调板写驱动怎么用">使用场景</a> ·
+  <a href="#pcb-查看优势">PCB 查看优势</a> ·
   <a href="#30-秒上手跟着示例走一遍">快速上手</a> ·
   <a href="#下载与安装">下载与安装</a> ·
   <a href="#支持范围与验证">支持范围</a> ·
@@ -25,7 +25,9 @@
 
 ## 下载与安装
 
-[下载 SchView 0.1.0（Apple Silicon，macOS 13 或以上）](https://github.com/xiaohao-1337/SchView/releases/download/v0.1.0/SchView-0.1.0-macOS-arm64.zip)。解压后将 SchView.app 拖入“应用程序”。此版本采用本地签名，未经 Apple 公证，首次打开可能出现系统安全提示。
+在 Apple Silicon Mac（macOS 13 或以上）上下载 ZIP，解压后将 `SchView.app` 拖入“应用程序”。[下载 SchView 安装包](https://github.com/xiaohao-1337/SchView/raw/refs/heads/main/build/SchView-macOS-arm64.zip)
+
+此版本采用本地签名，未经 Apple 公证，首次打开可能出现系统安全提示。
 
 ## 平时调板、写驱动怎么用
 
@@ -45,12 +47,27 @@
 2. 点第 5 脚左侧的引出线，再点 **查找连接**。右侧会列出 `USB_SEL` 网络的 3 个端点，其中 `TP20.1` 就是板上可以下探头的测试点。
 3. 点端点列表里的 `U5.84`，画布自动跳到主控页，能看到它对应 `PTC12`。这时代码里对 `PTC12`，板子上量 `TP20`，按 <kbd>⌘[</kbd> 还能一键退回刚才的充电电路。
 
-
 ### 日常看图顺手的小细节
 
 - **专注看图**：点 **只看图纸** 一键收起左右侧栏，按 <kbd>⌘0</kbd> 快速适配整页，点 **关闭文件** 清空当前窗口。
 - **来回跳转不迷路**：用 <kbd>⌘[</kbd> 返回刚才的位置和缩放比例，跨页核对两头很省心。
 - **融入 macOS**：画布跟随系统自动切换浅色 / 深色模式；界面默认随系统语言，也可以点地球图标随时切换简体中文或英文。
+
+## PCB 查看优势
+
+在 Mac 上按 <kbd>⌘O</kbd> 即可离线、只读打开 Cadence Allegro 原生 `.brd`。调板时，可以从驱动里的网络名、芯片的脚号或实物上的丝印开始，在板图上找到对应位置。
+
+### 在 Allegro PCB 上找器件和测试点
+
+- **按位号找器件。** 右栏的 **查找对象** 默认只勾选 **器件位号**。例如在 3588J V3 上输入 `j4`，唯一命中连接器 `J4`。点选结果或按回车，画布会将它居中并高亮。
+- **按网络核对两端的焊盘。** 同一块板上，勾选 **网络** 并搜索 `UART2_TX_M0_DEBUG`，可分别定位芯片焊盘 `U2.P29` 和连接器焊盘 `J1.110`。已知脚号时可直接选 **引脚**，既支持单独脚号，也支持完整地址。用 <kbd>⌘[</kbd> 可返回刚才的位置和缩放比例。
+- **按丝印、标签或封装反查位置。** 可组合勾选 **丝印** 和 **其他文字与标签**，同名文字按位置分别列出。切换类型会保留关键词。勾选 **封装符号** 则可按封装名查找板上的实例。搜索覆盖隐藏层，点选结果会显示目标所在层和对象类型。
+
+### 多层板只看调试时关心的内容
+
+左栏的 **图层** 按外层铜箔、丝印、板框与跨层对象、内层铜箔、装配、其他绘图层分组，可分别折叠。例如 3588J V1 有 70 个铜层及绘图层条目，左栏默认只列出其中 8 个关注层。取消勾选 **只列出关注层** 可浏览所有层，点星标自定义这块板的关注列表，下次打开同一文件会记住选择。
+
+点 **在画布上只显示关注层** 可把这个组合应用到板图，点单层旁的准星可以单看一层。需要对照整板时，点 **显示全部**，看完再点 **恢复之前选择**。切到 **板上对象** 还可以单独隐藏器件符号、丝印、焊盘、过孔或走线，也可以按位号隐藏单个器件及其附属标记。
 
 ## 支持范围与验证
 
@@ -58,7 +75,8 @@
 | --- | --- | --- |
 | **OrCAD Capture `.DSN`** | 器件、导线、引脚、层次页及外部子图 | 已实测内部格式 `3.2`。旧版格式、复杂总线及 CIS 装配变体覆盖有限；同名后缀的 SPECCTRA 布线文件不在支持范围内。 |
 | **Altium `.SchDoc`** | 单页原理图、标注及页内网络 | 已实测二进制 `FileHeader 5.0`。暂不支持 ASCII 格式 SchDoc、总线成员及信号线束。 |
-| **Altium `.PrjPcb`** | 按工程清单载入多页原理图并跨页查询 | 已实测平面工程。暂不支持重复通道层次展开与 PCB 布局查看。 |
+| **Altium `.PrjPcb`** | 按工程清单载入多页原理图并跨页查询 | 已实测平面工程。重复通道层次展开和工程内 Altium PCB 布局尚未覆盖。 |
+| **Cadence Allegro `.brd`** | 独立打开板文件，查看分层走线、丝印、器件、焊盘及过孔，按位号、标签或网络搜索定位 | 真实板已验证数据库布局 16.6、17.5。焊盘按放置边界近似，铺铜显示轮廓；字体采用系统字形。仅用于二维只读定位分析。 |
 
 > **网表一致性实测（Clay R6）**  
 > 我们把 Clay R6 共 **11 页** 原理图的解析结果，与 OrCAD Capture 导出的独立网表做了逐网比对：**167 个网络、564 个已连接引脚的端点分组全部一致**（仅有一处无导线网络的显示名与 Capture 不同，实际物理连接完全一致）。
@@ -69,15 +87,16 @@
 
 ## 合规、代码来源与使用边界
 
-SchView 为独立的兼容性原理图查看工具，与 Cadence、Altium 均无隶属、合作或官方认证关系。本文档中提及的产品名称与格式名称仅用于客观说明兼容范围，相关商标及知识产权归各自权利人所有。
+SchView 为独立的原理图与 PCB 查看工具，与 Cadence、Altium 均无隶属、合作或官方认证关系。本文档中提及的产品名称与格式名称仅用于客观说明兼容范围，相关商标及知识产权归各自权利人所有。
 
 | 组成部分 | 来源、许可与合规说明 |
 | --- | --- |
 | **SchView 应用及读取器** | 开发过程中有 AI 参与。经核查当前仓库中的 Swift、Go 源码与测试代码、构建脚本、依赖项及 macOS 应用包，未发现引入 Cadence 或 Altium 专有源码、SDK 或运行库的证据。 |
-| **CFB 容器及部分 OrCAD 记录读取** | 其中 8 个 Go 源文件标明改编自 Agni v0.15.14。上游项目说明其 OrCAD 记录布局参考了 OpenOrCadParser 及 KiCad 的公开格式资料。本项目保留了修改来源说明、Apache 2.0 许可证及上游 NOTICE 文件。[上游读取器](https://github.com/panyam/agni/tree/v0.15.14/readers/orcad) · [随附声明](#随附声明) · [随附声明](#随附声明) |
+| **CFB 容器及部分 OrCAD 记录读取** | 其中 8 个 Go 源文件标明改编自 Agni v0.15.14。上游项目说明其 OrCAD 记录布局参考了 OpenOrCadParser 及 KiCad 的公开格式资料。本项目保留了修改来源说明、Apache 2.0 许可证及上游 NOTICE 文件。[上游读取器](https://github.com/panyam/agni/tree/v0.15.14/readers/orcad) · [许可与 NOTICE](#随附声明) |
 | **Altium 格式参考资料** | SchDoc 的记录结构参考 KiCad 公开的技术说明，网络作用域等工程级设置参考 Altium 官方文档。SchDoc 与 DSN 共用上述 CFB 读取器。[KiCad 格式说明](https://dev-docs.kicad.org/en/import-formats/altium/index.html) · [Altium 工程设置](https://www.altium.com/documentation/altium-designer/accessing-defining-managing-project-options) |
-| **Go 运行时与标准库** | 随读取器二进制文件一并分发。基于当前源码构建应用时，打包脚本会一并复制 Go 的 BSD 三条款许可证及相关数学例程声明。[随附声明](#随附声明) · [随附声明](#随附声明) |
-| **Clay R6 示例及图纸** | 原理图出自 Michael Gubbels 的 Clay 硬件项目，示例取自 agni-samples，随附 MIT 许可证及版权声明。[示例来源](https://github.com/panyam/agni-samples/releases/tag/v0.1.22) · [随附声明](#随附声明) |
+| **Cadence Allegro 板图读取** | 二进制记录分帧改编自 TRACE Boardviewer 的 MIT 许可读取器，固定提交 `4082c45bf2ab58f6ff3edbcfc1272bcf189c2be7`。SchView 以 Go 实现版本分帧，增加分层绘图、文字和搜索映射。格式依据 KiCad 的公开技术说明。应用包附带 TRACE 许可证。[上游文件](https://github.com/trace-boardviewer/trace-boardviewer/blob/4082c45bf2ab58f6ff3edbcfc1272bcf189c2be7/src/lib/formats/allegro.ts) · [格式说明](https://dev-docs.kicad.org/en/import-formats/allegro/) |
+| **Go 运行时与标准库** | 随读取器二进制文件一并分发。基于当前源码构建应用时，打包脚本会一并复制 Go 的 BSD 三条款许可证及相关数学例程声明。[许可与数学例程声明](#随附声明) |
+| **Clay R6 示例图纸** | 原理图出自 Michael Gubbels 的 Clay 硬件项目，应用内示例取自 agni-samples，随附 MIT 许可证及版权声明。[示例来源](https://github.com/panyam/agni-samples/releases/tag/v0.1.22) · [示例许可证](#随附声明) |
 
 **许可与免责声明**
 
@@ -85,6 +104,35 @@ SchView 为独立的兼容性原理图查看工具，与 Cadence、Altium 均无
 - 本次核查仅针对当前版本及已识别的上游来源。AI 参与开发不替代第三方授权，源码层面的核查亦不足以作出无侵权或无法律冲突的保证。
 
 ## 随附声明
+
+<details>
+<summary>TRACE Boardviewer 许可全文</summary>
+
+```text
+MIT License
+
+Copyright (c) 2026 TRACE Boardviewer contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+</details>
 
 <details><summary>ThirdParty/Agni-LICENSE</summary>
 
@@ -424,4 +472,3 @@ SOFTWARE.
 ```
 
 </details>
-

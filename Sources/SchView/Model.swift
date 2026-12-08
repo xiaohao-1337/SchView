@@ -26,6 +26,9 @@ struct DrawingItem: Decodable {
   var align: String?
   var filled: Bool?
   var fillColor: Int?
+  var layer: Int?
+  var strokeWidth, angle, hole: Double?
+  var mirrored: Bool?
 
   var isLabel: Bool {
     switch kind {
@@ -53,10 +56,44 @@ struct DrawingItem: Decodable {
     switch kind {
     case "pin":
       return [ref, number].compactMap { $0 }.joined(separator: ".") + (text.map { "  " + $0 } ?? "")
-    case "part": return ref ?? L10n.text("Component")
+    case "part", "footprint": return ref ?? L10n.text("Component")
+    case "pad": return [ref, number].compactMap { $0 }.joined(separator: ".")
     case "wire": return L10n.text("Wire")
     case "bus": return L10n.text("Bus")
     default: return text ?? L10n.text("Drawing object")
+    }
+  }
+}
+
+struct BoardLayer: Decodable, Identifiable {
+  let id: Int
+  let name: String
+  var initiallyHidden: Bool?
+  var isSilkscreen: Bool { name.uppercased().contains(" / SILKSCREEN_") }
+}
+
+enum BoardSearchType: Int, CaseIterable {
+  case reference = 1, silkscreen, label, symbol, pin, net
+
+  var title: String {
+    switch self {
+    case .reference: return L10n.text("Reference designators")
+    case .silkscreen: return L10n.text("Silkscreen")
+    case .label: return L10n.text("Other text")
+    case .symbol: return L10n.text("Package symbols")
+    case .pin: return L10n.text("Pins")
+    case .net: return L10n.text("Nets")
+    }
+  }
+
+  var placeholder: String {
+    switch self {
+    case .reference: return L10n.text("Reference, e.g. J4")
+    case .silkscreen: return L10n.text("Silkscreen text…")
+    case .label: return L10n.text("Label text…")
+    case .symbol: return L10n.text("Package symbol name…")
+    case .pin: return L10n.text("Pin, e.g. J4 or U2.P29")
+    case .net: return L10n.text("Net name, e.g. UART")
     }
   }
 }
@@ -66,6 +103,8 @@ struct Sheet: Decodable {
   var width, height: Double
   var items: [DrawingItem]
   var warnings: [ReaderMessage]
+  var layers: [BoardLayer]?
+  var boardOrigin: [Double]?
   var breadcrumb: String {
     ([folder] + path.split(separator: "/").map(String.init) + [name]).joined(separator: " / ")
   }

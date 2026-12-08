@@ -13,13 +13,17 @@ struct Workbench: View {
         GeometryReader { geometry in
           HStack(spacing: 0) {
             if panels.visible.contains(.project) {
-              sidebar(index).frame(width: panels.width(.project, in: geometry.size.width)).clipped()
+              Group {
+                if work.isBoard { boardLayers } else { sidebar(index) }
+              }.frame(width: panels.width(.project, in: geometry.size.width)).clipped()
               divider(.project, in: geometry.size.width)
             }
             sheetArea.frame(maxWidth: .infinity, maxHeight: .infinity)
             if panels.visible.contains(.inspector) {
               divider(.inspector, in: geometry.size.width)
-              inspector(index).frame(width: panels.width(.inspector, in: geometry.size.width))
+              Group {
+                if work.isBoard { boardSearch(index) } else { inspector(index) }
+              }.frame(width: panels.width(.inspector, in: geometry.size.width))
                 .clipped()
                 .onDisappear { work.preview = nil }
             }
@@ -29,7 +33,11 @@ struct Workbench: View {
         HStack(spacing: 14) {
           Label(L10n.text("Read-only"), systemImage: "lock").foregroundStyle(accent)
           Text(L10n.text("Format %@", index.model.format))
-          Text(L10n.text("Sheets · %@", String(index.model.pages.count)))
+          if let layers = work.page?.layers {
+            Text(L10n.text("Layers · %@", String(layers.count)))
+          } else {
+            Text(L10n.text("Sheets · %@", String(index.model.pages.count)))
+          }
           Text(index.cached ? L10n.text("Index reused") : L10n.text("Index built"))
           Spacer()
           if !work.allWarnings.isEmpty {
@@ -46,10 +54,10 @@ struct Workbench: View {
           Text("SchView").font(.system(size: 46, weight: .semibold))
           Text(
             L10n.text(
-              "Open an OrCAD or Altium schematic to find connections by reference, pin, or net.")
+              "Find schematic connections or locate markings on an Allegro PCB.")
           ).foregroundStyle(.secondary)
           HStack {
-            Button(L10n.text("Open Schematic…")) { work.openPanel() }.buttonStyle(
+            Button(L10n.text("Open Design…")) { work.openPanel() }.buttonStyle(
               .borderedProminent
             ).tint(accent)
             Button(L10n.text("Try the Clay R6 Sample")) { work.sample() }
@@ -61,7 +69,7 @@ struct Workbench: View {
     }
     .overlay {
       if work.busy {
-        ProgressView(L10n.text("Reading schematic…")).padding(24).background(
+        ProgressView(L10n.text("Reading design…")).padding(24).background(
           .regularMaterial, in: RoundedRectangle(cornerRadius: 12))
       }
     }
@@ -71,8 +79,8 @@ struct Workbench: View {
         Button {
           work.openPanel()
         } label: {
-          Label(L10n.text("Open Schematic"), systemImage: "folder")
-        }.help(L10n.text("Open schematic (⌘O)"))
+          Label(L10n.text("Open Design"), systemImage: "folder")
+        }.help(L10n.text("Open design (⌘O)"))
         Button {
           work.closeFile()
         } label: {
@@ -95,19 +103,27 @@ struct Workbench: View {
           sidebarToggle(.project)
           sidebarToggle(.inspector)
           Button(
-            panels.visible.isEmpty ? L10n.text("Restore Sidebars") : L10n.text("Schematic Only")
+            panels.visible.isEmpty ? L10n.text("Restore Sidebars") : L10n.text("Drawing Only")
           ) { panels.toggleCanvasOnly() }
         }
       }
       ToolbarItem(placement: .primaryAction) { LanguageMenu(work: work) }
       ToolbarItem { if let file = work.source { Text(file.lastPathComponent).font(.headline) } }
     }
+    .onChange(of: work.source) { _ in
+      panels.showBoardSearchTypes = false
+      guard work.isBoard else { return }
+      for side in Sidebar.allCases where !panels.visible.contains(side) { panels.toggle(side) }
+      panels.showObjectFilters = false
+      panels.referenceFilter = ""
+    }
     .onReceive(NotificationCenter.default.publisher(for: .focusSchSearch)) { _ in
       guard work.index != nil else { return }
-      if panels.visible.contains(.project) {
+      let side: Sidebar = work.isBoard ? .inspector : .project
+      if panels.visible.contains(side) {
         searchFocus = true
       } else {
-        panels.toggle(.project)
+        panels.toggle(side)
         DispatchQueue.main.async { searchFocus = true }
       }
     }
@@ -127,9 +143,11 @@ struct Workbench: View {
             maxWidth: .infinity, alignment: .leading)
         }
         HStack {
-          Button(L10n.text("Locate Subsheet Folder…")) {
-            work.diagnostics = false
-            work.resolveDirectory()
+          if !work.isBoard {
+            Button(L10n.text("Locate Subsheet Folder…")) {
+              work.diagnostics = false
+              work.resolveDirectory()
+            }
           }
           Spacer()
           Button(L10n.text("Done")) { work.diagnostics = false }
@@ -157,7 +175,7 @@ struct Workbench: View {
     VStack(spacing: 0) {
       HStack {
         Image(systemName: "doc").foregroundStyle(.secondary)
-        Text(work.page?.breadcrumb ?? "").font(.callout).lineLimit(1)
+        Text(work.isBoard ? (work.page?.name ?? "") : (work.page?.breadcrumb ?? "")).font(.callout).lineLimit(1)
         Spacer()
         Button {
           work.fit()
@@ -193,21 +211,153 @@ struct Workbench: View {
     }
   }
 
+  private func searchField(_ placeholder: String) -> some View {
+    HStack {
+      Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+      TextField(placeholder, text: $work.query).textFieldStyle(
+        .plain
+      ).focused($searchFocus)
+      if !work.query.isEmpty { clearSearchButton }
+    }.padding(8).background(.background, in: RoundedRectangle(cornerRadius: 7)).padding(10)
+  }
+
+  private var clearSearchButton: some View {
+    Button { work.query = ""; searchFocus = true } label: {
+      Image(systemName: "xmark.circle.fill").accessibilityLabel(L10n.text("Clear Search"))
+    }.buttonStyle(.plain)
+  }
+
+  private func boardSearchField(_ placeholder: String) -> some View {
+    let label = L10n.text("Search PCB")
+    let box = RoundedRectangle(cornerRadius: 6)
+    let secondary = Color(nsColor: .secondaryLabelColor)
+    return VStack(alignment: .leading, spacing: 5) {
+      Text(label).font(.callout.weight(.semibold))
+      HStack(spacing: 8) {
+        Image(systemName: "magnifyingglass").foregroundStyle(secondary)
+          .accessibilityHidden(true).allowsHitTesting(false)
+        TextField(label, text: $work.query, prompt: Text(verbatim: placeholder).foregroundColor(secondary))
+          .labelsHidden().textFieldStyle(.plain).font(.body).focused($searchFocus)
+          .frame(maxWidth: .infinity)
+        if !work.query.isEmpty { clearSearchButton }
+      }
+      .padding(.horizontal, 10).frame(maxWidth: .infinity, minHeight: 36)
+      .background {
+        box.fill(Color(nsColor: .textBackgroundColor))
+          .contentShape(Rectangle()).onTapGesture { searchFocus = true }
+      }
+      .overlay {
+        box.strokeBorder(searchFocus ? accent : secondary, lineWidth: searchFocus ? 2 : 1)
+          .allowsHitTesting(false)
+      }
+    }.padding(10)
+  }
+
+  private func visible<ID: Hashable>(_ id: ID, hidden: Binding<Set<ID>>) -> Binding<Bool> {
+    Binding(
+      get: { !hidden.wrappedValue.contains(id) },
+      set: { show in
+        if show { hidden.wrappedValue.remove(id) } else { hidden.wrappedValue.insert(id) }
+      })
+  }
+
+  private var boardLayers: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      Picker(L10n.text("PCB display"), selection: $panels.showObjectFilters) {
+        Text(L10n.text("PCB Layers")).tag(false)
+        Text(L10n.text("Board Objects")).tag(true)
+      }.labelsHidden().pickerStyle(.segmented).padding(10)
+      Divider()
+      ScrollView {
+        VStack(alignment: .leading, spacing: 2) {
+          if panels.showObjectFilters {
+            ForEach(BoardObject.allCases, id: \.self) { kind in
+              Toggle(kind.title, isOn: visible(kind.rawValue, hidden: $work.hiddenObjects))
+                .padding(.horizontal, 12).padding(.vertical, 3)
+            }
+            Divider().padding(.top, 8)
+            sectionTitle(L10n.text("Individual components"))
+            TextField(L10n.text("Filter references…"), text: $panels.referenceFilter)
+              .textFieldStyle(.roundedBorder).padding(.horizontal, 10)
+            LazyVStack(alignment: .leading) {
+              ForEach(
+                (work.index?.boardReferences ?? []).filter {
+                  panels.referenceFilter.isEmpty
+                    || $0.localizedCaseInsensitiveContains(panels.referenceFilter)
+                }, id: \.self
+              ) { ref in
+                Toggle(ref, isOn: visible(ref, hidden: $work.hiddenComponents))
+              }
+            }.padding(.horizontal, 12).padding(.vertical, 6)
+          } else {
+            BoardLayerControls(work: work)
+          }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+      }.toggleStyle(.checkbox).font(.callout)
+    }.background(Color(nsColor: .controlBackgroundColor))
+  }
+
+  private func boardSearch(_ index: Index) -> some View {
+    let types = BoardSearchType.allCases.filter(work.boardSearchTypes.contains)
+    let placeholder = types.count == 1 ? types[0].placeholder : L10n.text("Search selected objects…")
+    return VStack(alignment: .leading, spacing: 0) {
+      HStack {
+        Text(L10n.text("Find by")).font(.callout)
+        boardTypeMenu(types)
+      }.padding(.horizontal, 10).padding(.top, 10)
+      boardSearchField(placeholder).onSubmit {
+        if work.results.count == 1, let target = work.results.first { work.jump(target) }
+      }
+      if types.isEmpty {
+        Text(L10n.text("Select at least one object type.")).font(.callout)
+          .foregroundStyle(.secondary).padding(.horizontal, 12)
+      } else if !work.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        sectionTitle(L10n.text("Search Results · %@", String(work.results.count)))
+        if work.results.isEmpty {
+          Text(L10n.text("No matches")).foregroundStyle(.secondary).padding()
+        }
+        targetList(work.results, index)
+      }
+      Spacer(minLength: 0)
+    }.background(Color(nsColor: .controlBackgroundColor))
+  }
+
+  private func boardTypeMenu(_ types: [BoardSearchType]) -> some View {
+    let names = types.map(\.title).joined(separator: " + ")
+    let title: String
+    switch types.count {
+    case 0: title = L10n.text("Choose types")
+    case 1, 2: title = names
+    default: title = L10n.text("%@ object types", String(types.count))
+    }
+    return Button {
+      panels.showBoardSearchTypes.toggle()
+    } label: {
+      HStack {
+        Text(title).lineLimit(1)
+        Spacer(minLength: 4)
+        Image(systemName: "chevron.down").imageScale(.small).foregroundStyle(.secondary)
+      }
+    }
+    .buttonStyle(.bordered)
+    .accessibilityLabel(L10n.text("Find by")).accessibilityValue(types.isEmpty ? title : names)
+    .popover(isPresented: $panels.showBoardSearchTypes, arrowEdge: .bottom) {
+      VStack(alignment: .leading, spacing: 8) {
+        ForEach(BoardSearchType.allCases, id: \.self) { type in
+          Toggle(type.title, isOn: Binding(
+            get: { work.boardSearchTypes.contains(type) },
+            set: { selected in
+              if selected { work.boardSearchTypes.insert(type) }
+              else { work.boardSearchTypes.remove(type) }
+            }))
+        }
+      }.toggleStyle(.checkbox).padding(12)
+    }
+  }
+
   func sidebar(_ index: Index) -> some View {
     VStack(alignment: .leading, spacing: 0) {
-      HStack {
-        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-        TextField(L10n.text("Search references, pins, nets…"), text: $work.query).textFieldStyle(
-          .plain
-        ).focused($searchFocus)
-        if !work.query.isEmpty {
-          Button {
-            work.query = ""
-          } label: {
-            Image(systemName: "xmark.circle.fill").accessibilityLabel(L10n.text("Clear Search"))
-          }.buttonStyle(.plain)
-        }
-      }.padding(8).background(.background, in: RoundedRectangle(cornerRadius: 7)).padding(10)
+      searchField(L10n.text("Search references, pins, nets…"))
       if work.query.isEmpty {
         sectionTitle(L10n.text("Project Sheets"))
         ScrollView {
@@ -270,7 +420,7 @@ struct Workbench: View {
             VStack(alignment: .leading, spacing: 4) {
               Text(it.kind == "wire" ? it.net.map(index.model.netName) ?? it.title : it.title)
                 .font(.callout.weight(.medium)).lineLimit(2)
-              Text(p.breadcrumb).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+              Text(resultDetail(it, p, index)).font(.caption).foregroundStyle(.secondary).lineLimit(4)
             }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
               .background(
                 work.view.page == t.page && work.view.selected == t.item
@@ -282,6 +432,24 @@ struct Workbench: View {
       }.padding(.horizontal, 6)
     }
   }
+  private func resultDetail(_ item: DrawingItem, _ page: Sheet, _ index: Index) -> String {
+    guard let layers = page.layers else { return page.breadcrumb }
+    let layer = layers.first { $0.id == item.layer }
+    let kind = item.kind == "legend"
+      ? (layer?.isSilkscreen == true ? BoardSearchType.silkscreen.title : BoardSearchType.label.title)
+      : BoardObject(item: item)?.title
+    var detail = [layer?.name, kind,
+                  item.kind == "footprint" ? item.text : item.net.map(index.model.netName)]
+      .compactMap { $0 }.joined(separator: " · ")
+    if let origin = page.boardOrigin, origin.count == 2 {
+      let box = item.bounds
+      let x = (origin[0] + box.midX).formatted(.number.precision(.fractionLength(1)))
+      let y = (origin[1] - box.midY).formatted(.number.precision(.fractionLength(1)))
+      detail += "\nX \(x) · Y \(y) mil"
+    }
+    return detail
+  }
+
   func inspector(_ index: Index) -> some View {
     VStack(alignment: .leading, spacing: 0) {
       sectionTitle(L10n.text("Selection"))

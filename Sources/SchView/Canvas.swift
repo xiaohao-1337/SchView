@@ -4,7 +4,9 @@ import SwiftUI
 struct SheetCanvas: NSViewRepresentable {
   @ObservedObject var workspace: Workspace
   func makeNSView(context: Context) -> SchematicView { SchematicView(workspace) }
-  func updateNSView(_ nsView: SchematicView, context: Context) { nsView.needsDisplay = true }
+  func updateNSView(_ nsView: SchematicView, context: Context) {
+    nsView.refreshDisplay()
+  }
 }
 
 @MainActor final class SchematicView: NSView {
@@ -27,6 +29,27 @@ struct SheetCanvas: NSViewRepresentable {
   private weak var layoutIndex: Index?
   private var layoutPage = -1
   private var labels: [SheetLabel] = []
+  private var boardEntries: [BoardDrawing.Entry] = []
+
+  private struct DisplayState: Equatable {
+    let view: Viewport
+    let preview, net: Int?
+    let layers: Set<Int>
+    let components, objects: Set<String>
+  }
+  private weak var lastDisplayIndex: Index?
+  private var lastDisplayState: DisplayState?
+  @discardableResult func refreshDisplay() -> Bool {
+    let state = DisplayState(
+      view: workspace.view, preview: workspace.preview, net: workspace.activeNet,
+      layers: workspace.hiddenLayers, components: workspace.hiddenComponents, objects: workspace.hiddenObjects)
+    guard lastDisplayIndex !== workspace.index || state != lastDisplayState else { return false }
+    lastDisplayIndex = workspace.index
+    lastDisplayState = state
+    setAccessibilityLabel(L10n.text(workspace.isBoard ? "PCB canvas" : "Schematic canvas"))
+    needsDisplay = true
+    return true
+  }
   override func viewDidChangeEffectiveAppearance() {
     super.viewDidChangeEffectiveAppearance()
     needsDisplay = true
@@ -50,7 +73,7 @@ struct SheetCanvas: NSViewRepresentable {
   }
   override func draw(_ dirtyRect: NSRect) {
     let palette = SheetPalette.matching(effectiveAppearance)
-    palette.surround.setFill()
+    (workspace.isBoard ? BoardDrawing.background : palette.surround).setFill()
     bounds.intersection(dirtyRect).fill()
     guard let ctx = NSGraphicsContext.current?.cgContext, let page = workspace.page, page.width > 0
     else { return }
@@ -61,15 +84,20 @@ struct SheetCanvas: NSViewRepresentable {
     ctx.translateBy(x: origin.x, y: origin.y)
     ctx.scaleBy(x: scale, y: scale)
     let paper = CGRect(x: 0, y: 0, width: page.width, height: page.height)
-    ctx.setFillColor(palette.paper.cgColor)
-    ctx.fill(paper)
     ctx.setLineCap(.round)
     ctx.setLineJoin(.round)
     if layoutIndex !== workspace.index || layoutPage != workspace.view.page {
-      labels = SheetLabelLayout.place(page)
+      labels = workspace.isBoard ? [] : SheetLabelLayout.place(page)
+      boardEntries = workspace.isBoard ? BoardDrawing.prepare(page) : []
       layoutIndex = workspace.index
       layoutPage = workspace.view.page
     }
+    if workspace.isBoard {
+      BoardDrawing.draw(boardEntries, page: page, workspace: workspace, in: ctx, scale: scale)
+      return
+    }
+    ctx.setFillColor(palette.paper.cgColor)
+    ctx.fill(paper)
     for it in page.items where !it.isLabel { drawGeometry(it, ctx, palette) }
     let accent = palette.selection
     if let net = workspace.activeNet {
@@ -214,7 +242,7 @@ struct SheetCanvas: NSViewRepresentable {
     }
   }
   override func mouseUp(with e: NSEvent) {
-    if !dragged { workspace.clicked(hits(at: convert(e.locationInWindow, from: nil))) }
+    if !dragged && !workspace.isBoard { workspace.clicked(hits(at: convert(e.locationInWindow, from: nil))) }
     anchor = nil
   }
   private func zoom(_ factor: CGFloat, at p: CGPoint) {

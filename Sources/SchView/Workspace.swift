@@ -4,7 +4,8 @@ import UniformTypeIdentifiers
 @MainActor final class Workspace: ObservableObject {
   @Published private(set) var index: Index?
   @Published var view = Viewport()
-  @Published var query = "" { didSet { results = index?.search(query) ?? [] } }
+  @Published var query = "" { didSet { refreshSearch() } }
+  @Published var boardSearchTypes: Set<BoardSearchType> = [.reference] { didSet { refreshSearch() } }
   @Published var results: [Target] = []
   @Published var candidates: [Int] = []
   @Published var preview: Int?
@@ -12,6 +13,13 @@ import UniformTypeIdentifiers
   @Published var busy = false
   @Published var diagnostics = false
   @Published var collapsed = Set<String>()
+  @Published var layerBrowser = BoardLayerBrowser()
+  private var layersBeforeShowAll: Set<Int>?
+  @Published var hiddenLayers = Set<Int>() {
+    didSet { if !hiddenLayers.isEmpty { layersBeforeShowAll = nil } }
+  }
+  @Published var hiddenComponents = Set<String>()
+  @Published var hiddenObjects = Set<String>()
   @Published var error: String?
   @Published var source: URL?
   private(set) var sourceRoot: URL?
@@ -20,9 +28,17 @@ import UniformTypeIdentifiers
   @Published private(set) var forwardStack: [Viewport] = []
   private var taskID = UUID()
   private let cacheDirectory: URL?
-  init(cacheDirectory: URL? = nil) { self.cacheDirectory = cacheDirectory }
+  private let preferences: UserDefaults
+  init(cacheDirectory: URL? = nil, preferences: UserDefaults = .standard) {
+    self.cacheDirectory = cacheDirectory
+    self.preferences = preferences
+  }
+  private func refreshSearch() {
+    results = index?.search(query, boardTypes: boardSearchTypes) ?? []
+  }
   var canCloseFile: Bool { index != nil || busy }
   var page: Sheet? { index?.model.pages[view.page] }
+  var isBoard: Bool { page?.layers != nil }
   var selection: DrawingItem? { view.selected.flatMap { page?.items[$0] } }
   var allWarnings: [String] {
     index?.model.pages.flatMap { p in p.warnings.map { p.breadcrumb + " · " + $0.localized() } }
@@ -31,11 +47,11 @@ import UniformTypeIdentifiers
 
   func openPanel() {
     let panel = NSOpenPanel()
-    panel.allowedContentTypes = ["dsn", "schdoc", "prjpcb"].compactMap {
+    panel.allowedContentTypes = ["dsn", "schdoc", "prjpcb", "brd"].compactMap {
       UTType(filenameExtension: $0)
     }
     panel.message = L10n.text(
-      "Select an OrCAD schematic (.dsn), Altium sheet (.SchDoc), or Altium project (.PrjPcb).")
+      "Select a schematic, an Altium project, or an Allegro board (.brd).")
     if panel.runModal() == .OK, let url = panel.url { open(url) }
   }
   func resolveDirectory() {
@@ -82,6 +98,11 @@ import UniformTypeIdentifiers
     showsWelcome = false
     index = loaded
     self.source = source
+    if let layers = page?.layers {
+      let favorites = preferences.array(forKey: favoritesKey(for: source)) as? [Int]
+      layerBrowser = BoardLayerBrowser(layers, savedFavorites: favorites)
+      hiddenLayers = Set(layers.filter { $0.initiallyHidden == true }.map(\.id))
+    }
     sourceRoot = root
     fit()
   }
@@ -99,43 +120,91 @@ import UniformTypeIdentifiers
     error = nil
     diagnostics = false
     collapsed = []
+    layerBrowser = BoardLayerBrowser()
+    layersBeforeShowAll = nil
+    hiddenLayers = []
+    hiddenObjects = []
+    hiddenComponents = []
     query = ""
+    boardSearchTypes = [.reference]
     activeNet = nil
     candidates = []
     preview = nil
     backStack = []
     forwardStack = []
   }
+  private func favoritesKey(for source: URL) -> String {
+    "PCB.FavoriteLayers." + source.standardizedFileURL.resolvingSymlinksInPath().path
+  }
+  func toggleFavoriteLayer(_ id: Int) {
+    guard let source else { return }
+    if !layerBrowser.favorites.insert(id).inserted { layerBrowser.favorites.remove(id) }
+    preferences.set(layerBrowser.favorites.sorted(), forKey: favoritesKey(for: source))
+  }
+  func isolateFavoriteLayers() {
+    guard let layers = page?.layers, !layerBrowser.favorites.isEmpty else { return }
+    layersBeforeShowAll = nil
+    hiddenLayers = Set(layers.map(\.id)).subtracting(layerBrowser.favorites)
+  }
+  var allLayersButtonTitle: String {
+    if layersBeforeShowAll != nil { return L10n.text("Restore selection") }
+    return L10n.text(hiddenLayers.isEmpty ? "Hide all layers" : "Show All")
+  }
+  func toggleAllLayers() {
+    guard let layers = page?.layers else { return }
+    if let saved = layersBeforeShowAll {
+      hiddenLayers = saved
+    } else if hiddenLayers.isEmpty {
+      hiddenLayers = Set(layers.map(\.id))
+    } else {
+      layersBeforeShowAll = hiddenLayers
+      hiddenLayers = []
+    }
+  }
   func fit() {
     guard let p = page else { return }
     view.center = CGPoint(x: p.width / 2, y: p.height / 2)
     view.zoom = 1
   }
-  private func remember() {
-    if backStack.last != view { backStack.append(view) }
-    forwardStack = []
-    candidates = []
-    preview = nil
+  private func navigate(to destination: Viewport) {
+    if view != destination {
+      if backStack.last != view { backStack.append(view) }
+      forwardStack = []
+      view = destination
+    }
+    if !candidates.isEmpty { candidates = [] }
+    if preview != nil { preview = nil }
   }
   func showPage(_ id: Int) {
-    guard view.page != id else { return }
-    remember()
-    view.page = id
-    view.selected = nil
-    fit()
+    guard view.page != id, let pages = index?.model.pages, pages.indices.contains(id) else { return }
+    let p = pages[id]
+    navigate(to: Viewport(page: id, center: CGPoint(x: p.width / 2, y: p.height / 2)))
   }
   func jump(_ target: Target) {
-    guard let p = index?.model.pages[target.page] else { return }
-    remember()
-    view.page = target.page
-    view.selected = target.item
+    guard let pages = index?.model.pages, pages.indices.contains(target.page) else { return }
+    let p = pages[target.page]
+    guard p.items.indices.contains(target.item) else { return }
     let obj = p.items[target.item]
-    let box = obj.bounds
-    view.center =
+    let box = obj.kind == "legend" ? BoardDrawing.textBounds(obj) : obj.bounds
+    let center =
       obj.kind == "pin" && !obj.isHidden ? obj.vertices[0] : CGPoint(x: box.midX, y: box.midY)
     let size = max(box.width / max(1, p.width), box.height / max(1, p.height))
-    view.zoom = min(6, max(1.4, 0.5 / max(0.001, size)))
+    let board = p.layers != nil
+    let zoom = min(board ? 12 : 6, max(1.4, (board ? 0.24 : 0.5) / max(0.001, size)))
+    navigate(to: Viewport(page: target.page, selected: target.item, center: center, zoom: zoom))
+    revealBoardItem(obj)
     if let n = activeNet, obj.net != n { activeNet = nil }
+  }
+  func boardItemVisible(_ item: DrawingItem) -> Bool {
+    guard let layer = item.layer else { return false }
+    if let ref = item.ref, hiddenComponents.contains(ref) { return false }
+    return !hiddenLayers.contains(layer) && !hiddenObjects.contains(BoardObject(item: item)?.rawValue ?? item.kind)
+  }
+  private func revealBoardItem(_ item: DrawingItem) {
+    guard let layer = item.layer else { return }
+    if let ref = item.ref { hiddenComponents.remove(ref) }
+    hiddenLayers.remove(layer)
+    hiddenObjects.remove(BoardObject(item: item)?.rawValue ?? item.kind)
   }
   func choose(_ i: Int) {
     if selection?.net != page?.items[i].net { activeNet = nil }
@@ -167,6 +236,7 @@ import UniformTypeIdentifiers
   }
   private func restore(_ saved: Viewport) {
     view = saved
+    if let selection { revealBoardItem(selection) }
     preview = nil
     candidates = []
     if selection?.net != activeNet { activeNet = nil }
