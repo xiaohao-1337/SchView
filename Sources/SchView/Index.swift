@@ -1,0 +1,198 @@
+import CryptoKit
+import Foundation
+import SQLite3
+
+private let sqlCopy = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+private func fingerprint(_ data: Data) -> String {
+  SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+}
+private func digest(_ path: String) throws -> String {
+  try fingerprint(Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe))
+}
+
+final class Index {
+  private var db: OpaquePointer?
+  let model: Schematic
+  let cached: Bool
+  let spatial: [PageSpatialIndex]
+  let tree: PageTree
+  private(set) var endpoints: [Int: [Target]] = [:]
+
+  private init(_ db: OpaquePointer, _ model: Schematic, cached: Bool) {
+    self.db = db
+    self.model = model
+    self.cached = cached
+    spatial = model.pages.map(PageSpatialIndex.init)
+    tree = PageTree(model.pages)
+    for (p, page) in model.pages.enumerated() {
+      for (i, it) in page.items.enumerated() where it.kind == "pin" {
+        if let net = it.net { endpoints[net, default: []].append(Target(page: p, item: i)) }
+      }
+    }
+  }
+  deinit { sqlite3_close(db) }
+
+  static func load(_ file: URL, root: URL? = nil, cacheAt: URL? = nil) throws -> Index {
+    let fm = FileManager.default
+    let bin = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent(
+      "schview-reader")
+    let path = file.resolvingSymlinksInPath().standardizedFileURL.path
+    let dir =
+      cacheAt
+      ?? fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("SchView")
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    let version = try digest(bin.path)
+    let key = fingerprint(
+      Data(["index-4", version, path, root?.path ?? ""].joined(separator: "\u{0}").utf8))
+    let target = dir.appendingPathComponent(key + ".sqlite")
+    if root == nil, let hit = readCached(target),
+      hit.model.files.allSatisfy({ (try? digest($0.key)) == $0.value })
+    {
+      return hit
+    }
+
+    let worker = Process()
+    let pipe = Pipe()
+    let errors = dir.appendingPathComponent(UUID().uuidString)
+    guard fm.createFile(atPath: errors.path, contents: nil) else {
+      throw SchError(L10n.text("Unable to create the reader log."))
+    }
+    defer { try? fm.removeItem(at: errors) }
+    let err = try FileHandle(forWritingTo: errors)
+    defer { try? err.close() }
+    worker.executableURL = bin
+    worker.arguments = (root.map { ["-root", $0.path] } ?? []) + ["-json-errors", "--", path]
+    worker.standardOutput = pipe
+    worker.standardError = err
+    try worker.run()
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    worker.waitUntilExit()
+    guard worker.terminationStatus == 0 else {
+      let message = (try? Data(contentsOf: errors)).flatMap {
+        try? JSONDecoder().decode(ReaderMessage.self, from: $0)
+      }
+      throw SchError(
+        L10n.text("Unable to read %@", file.lastPathComponent) + "\n"
+          + (message?.localized() ?? L10n.text("The reader exited unexpectedly.")))
+    }
+    guard let model = try? Schematic.decode(data) else {
+      throw SchError(L10n.text("Invalid response from the schematic reader."))
+    }
+    guard !model.pages.isEmpty else {
+      throw SchError(L10n.text("No readable schematic sheets in this project."))
+    }
+    let temp = dir.appendingPathComponent(UUID().uuidString + ".sqlite")
+    defer { try? fm.removeItem(at: temp) }
+    let complete = model.pages.allSatisfy { $0.width > 0 }
+    var handle: OpaquePointer?
+    guard sqlite3_open(complete ? temp.path : ":memory:", &handle) == SQLITE_OK, let db = handle
+    else {
+      sqlite3_close(handle)
+      throw SchError(L10n.text("Unable to create the SQLite index."))
+    }
+    let index = Index(db, model, cached: false)
+    try index.build(data)
+    // A missing branch must be retried on every reopen, including when the file appears later.
+    if complete {
+      try index.check(sqlite3_close(db))
+      index.db = nil
+      guard rename(temp.path, target.path) == 0 else {
+        throw SchError(L10n.text("Unable to save the SQLite cache."))
+      }
+      guard let published = readCached(target, cached: false) else {
+        throw SchError(L10n.text("Unable to open the new index."))
+      }
+      return published
+    }
+    return index
+  }
+  private static func openReadOnly(_ file: URL) -> OpaquePointer? {
+    var db: OpaquePointer?
+    let uri = file.absoluteString + "?immutable=1"
+    guard sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK else {
+      sqlite3_close(db)
+      return nil
+    }
+    return db
+  }
+  private static func readCached(_ file: URL, cached: Bool = true) -> Index? {
+    guard let handle = openReadOnly(file) else { return nil }
+    var stmt: OpaquePointer?
+    defer { sqlite3_finalize(stmt) }
+    guard sqlite3_prepare_v2(handle, "SELECT data FROM model", -1, &stmt, nil) == SQLITE_OK,
+      sqlite3_step(stmt) == SQLITE_ROW, let blob = sqlite3_column_blob(stmt, 0),
+      let model = try? Schematic.decode(
+        Data(bytes: blob, count: Int(sqlite3_column_bytes(stmt, 0))))
+    else {
+      sqlite3_close_v2(handle)
+      return nil
+    }
+    return Index(handle, model, cached: cached)
+  }
+  private func check(_ rc: Int32, _ wanted: Int32 = SQLITE_OK) throws {
+    if rc != wanted { throw SchError(L10n.text("Index operation failed (SQLite %@).", String(rc))) }
+  }
+  private func exec(_ sql: String) throws { try check(sqlite3_exec(db, sql, nil, nil, nil)) }
+  private func build(_ data: Data) throws {
+    try exec(
+      "BEGIN; CREATE TABLE model(data BLOB NOT NULL); CREATE TABLE terms(term TEXT NOT NULL, p INTEGER NOT NULL, i INTEGER NOT NULL)"
+    )
+    var payload: OpaquePointer?
+    defer { sqlite3_finalize(payload) }
+    try check(sqlite3_prepare_v2(db, "INSERT INTO model VALUES (?)", -1, &payload, nil))
+    try data.withUnsafeBytes {
+      try check(sqlite3_bind_blob(payload, 1, $0.baseAddress, Int32($0.count), sqlCopy))
+    }
+    try check(sqlite3_step(payload), SQLITE_DONE)
+    var row: OpaquePointer?
+    defer { sqlite3_finalize(row) }
+    try check(sqlite3_prepare_v2(db, "INSERT INTO terms VALUES(?,?,?)", -1, &row, nil))
+    for (p, page) in model.pages.enumerated() {
+      var wires = Set<Int>()
+      let aliases = Set(page.items.filter { $0.kind == "alias" }.compactMap(\.net))
+      for (i, it) in page.items.enumerated() {
+        var terms: [String?]
+        switch it.kind {
+        case "pin":
+          terms = [it.text, it.number, it.number.flatMap { num in it.ref.map { $0 + "." + num } }]
+        case "part": terms = [it.ref]
+        case "alias", "text": terms = [it.text]
+        case "wire":
+          guard let n = it.net, !aliases.contains(n), wires.insert(n).inserted else { continue }
+          if let name = model.nets[String(n)], !name.isEmpty {
+            terms = [name]
+          } else {
+            terms = L10n.supportedBundles.map { L10n.text("Unnamed #%@", String(n), in: $0) }
+          }
+        default: continue
+        }
+        for term in Set(terms.compactMap { $0?.lowercased() }).filter({ !$0.isEmpty }) {
+          sqlite3_reset(row)
+          try check(sqlite3_bind_text(row, 1, term, -1, sqlCopy))
+          try check(sqlite3_bind_int64(row, 2, Int64(p)))
+          try check(sqlite3_bind_int64(row, 3, Int64(i)))
+          try check(sqlite3_step(row), SQLITE_DONE)
+        }
+      }
+    }
+    try exec("CREATE INDEX terms_by_name ON terms(term); COMMIT")
+  }
+  func search(_ query: String) -> [Target] {
+    let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !q.isEmpty else { return [] }
+    let sql = """
+      SELECT p,i FROM terms WHERE instr(term, ?1)>0 GROUP BY p,i
+      ORDER BY min(CASE WHEN term=?1 THEN 0 WHEN instr(term,?1)=1 THEN 1 ELSE 2 END),p,i
+      """
+    var stmt: OpaquePointer?
+    defer { sqlite3_finalize(stmt) }
+    guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+    sqlite3_bind_text(stmt, 1, q, -1, sqlCopy)
+    var results: [Target] = []
+    while sqlite3_step(stmt) == SQLITE_ROW {
+      results.append(
+        Target(page: Int(sqlite3_column_int64(stmt, 0)), item: Int(sqlite3_column_int64(stmt, 1))))
+    }
+    return results
+  }
+}

@@ -1,0 +1,427 @@
+
+<h1 align="center">SchView</h1>
+
+<p align="center">
+  <strong>在 Mac 上直接看 OrCAD 和 Altium 原理图，顺着一根线查清它连到了哪里。</strong>
+</p>
+
+<p align="center">
+  OrCAD Capture (<code>.DSN</code>) · Altium Designer (<code>.PrjPcb</code> / <code>.SchDoc</code>) · 本地离线只读 · 简体中文 / English
+</p>
+
+<p align="center">
+  <a href="#平时调板写驱动怎么用">使用场景</a> ·
+  <a href="#30-秒上手跟着示例走一遍">快速上手</a> ·
+  <a href="#下载与安装">下载与安装</a> ·
+  <a href="#支持范围与验证">支持范围</a> ·
+  <a href="#合规代码来源与使用边界">合规与许可</a>
+</p>
+
+---
+
+调新板子的时候，代码里写的是 GPIO 端口名，示波器探头却得在板子上找测试点。以前在 Mac 上干活，要么专门开虚拟机装一套庞大的 EDA，要么催硬件同事导 PDF、导网表，翻十几页图纸还容易看串行。
+
+**SchView 就是为了省掉这步折腾。** 手里只要有任意一条线索——引脚名、网络名，或者板子上的丝印位号——直接搜出来就能定位到图纸，再顺着走线跨页摸清另一头接在哪。整个过程完全离线、只读打开，不会动到原文件，也不用装任何原厂 EDA 软件。
+
+## 下载与安装
+
+[下载 SchView 0.1.0（Apple Silicon，macOS 13 或以上）](https://github.com/xiaohao-1337/SchView/releases/download/v0.1.0/SchView-0.1.0-macOS-arm64.zip)。解压后将 SchView.app 拖入“应用程序”。此版本采用本地签名，未经 Apple 公证，首次打开可能出现系统安全提示。
+
+## 平时调板、写驱动怎么用
+
+| 调板时常遇到的问题 | 在 SchView 里怎么查 |
+| --- | --- |
+| **配串口时**，哪个复用脚真正引到了排针或接插件？ | 直接搜引脚功能名（比如 `UART0_TX`），选中候选脚再点 **查找连接**。以自带的 Clay R6 示例为例，`U5.36` 复用带 `UART0_TX`，顺着网一眼就能看到它接到了 `J7.6`。 |
+| **对设备树或驱动时**，外设的使能脚归哪个 GPIO 管？ | 搜外设引脚名或直接敲 `位号.脚号`，点选引出线，从同网端点一键跳到 MCU 所在页，核对端口名和物理脚号即可。 |
+| **准备抓波形时**，示波器探头该往哪儿落？ | 搜网络名或从已知引脚出发高亮整条网，在端点列表里直接挑出同网的测试点（如 `TP20`），按位号去板子上找就行。 |
+
+## 30 秒上手：跟着示例走一遍
+
+打开 `SchView.app`，按 <kbd>⌘O</kbd> 就能载入 OrCAD 主 `.dsn` 或 Altium 工程 `.PrjPcb`；如果手头只有单张 Altium 图纸，直接打开 `.SchDoc` 也可以。多页工程记得保留子图原本的相对目录，万一碰到缺页，点 **定位子图目录** 补上即可。
+
+想先试试手感，可以用内置的 **Clay R6** 示例找一下充电使能信号的测试点：
+
+1. 在欢迎页点 **试用 Clay R6 示例**，按 <kbd>⌘F</kbd> 搜 `U1.5`，点结果直接落到充电芯片的 `EN_B` 引脚。
+2. 点第 5 脚左侧的引出线，再点 **查找连接**。右侧会列出 `USB_SEL` 网络的 3 个端点，其中 `TP20.1` 就是板上可以下探头的测试点。
+3. 点端点列表里的 `U5.84`，画布自动跳到主控页，能看到它对应 `PTC12`。这时代码里对 `PTC12`，板子上量 `TP20`，按 <kbd>⌘[</kbd> 还能一键退回刚才的充电电路。
+
+
+### 日常看图顺手的小细节
+
+- **专注看图**：点 **只看图纸** 一键收起左右侧栏，按 <kbd>⌘0</kbd> 快速适配整页，点 **关闭文件** 清空当前窗口。
+- **来回跳转不迷路**：用 <kbd>⌘[</kbd> 返回刚才的位置和缩放比例，跨页核对两头很省心。
+- **融入 macOS**：画布跟随系统自动切换浅色 / 深色模式；界面默认随系统语言，也可以点地球图标随时切换简体中文或英文。
+
+## 支持范围与验证
+
+| 文件格式 | 当前可查看内容 | 已知边界 |
+| --- | --- | --- |
+| **OrCAD Capture `.DSN`** | 器件、导线、引脚、层次页及外部子图 | 已实测内部格式 `3.2`。旧版格式、复杂总线及 CIS 装配变体覆盖有限；同名后缀的 SPECCTRA 布线文件不在支持范围内。 |
+| **Altium `.SchDoc`** | 单页原理图、标注及页内网络 | 已实测二进制 `FileHeader 5.0`。暂不支持 ASCII 格式 SchDoc、总线成员及信号线束。 |
+| **Altium `.PrjPcb`** | 按工程清单载入多页原理图并跨页查询 | 已实测平面工程。暂不支持重复通道层次展开与 PCB 布局查看。 |
+
+> **网表一致性实测（Clay R6）**  
+> 我们把 Clay R6 共 **11 页** 原理图的解析结果，与 OrCAD Capture 导出的独立网表做了逐网比对：**167 个网络、564 个已连接引脚的端点分组全部一致**（仅有一处无导线网络的显示名与 Capture 不同，实际物理连接完全一致）。
+
+源码入口见 [Swift 界面](Sources/SchView/) 和 [Go 读取器](Reader/)。
+
+---
+
+## 合规、代码来源与使用边界
+
+SchView 为独立的兼容性原理图查看工具，与 Cadence、Altium 均无隶属、合作或官方认证关系。本文档中提及的产品名称与格式名称仅用于客观说明兼容范围，相关商标及知识产权归各自权利人所有。
+
+| 组成部分 | 来源、许可与合规说明 |
+| --- | --- |
+| **SchView 应用及读取器** | 开发过程中有 AI 参与。经核查当前仓库中的 Swift、Go 源码与测试代码、构建脚本、依赖项及 macOS 应用包，未发现引入 Cadence 或 Altium 专有源码、SDK 或运行库的证据。 |
+| **CFB 容器及部分 OrCAD 记录读取** | 其中 8 个 Go 源文件标明改编自 Agni v0.15.14。上游项目说明其 OrCAD 记录布局参考了 OpenOrCadParser 及 KiCad 的公开格式资料。本项目保留了修改来源说明、Apache 2.0 许可证及上游 NOTICE 文件。[上游读取器](https://github.com/panyam/agni/tree/v0.15.14/readers/orcad) · [随附声明](#随附声明) · [随附声明](#随附声明) |
+| **Altium 格式参考资料** | SchDoc 的记录结构参考 KiCad 公开的技术说明，网络作用域等工程级设置参考 Altium 官方文档。SchDoc 与 DSN 共用上述 CFB 读取器。[KiCad 格式说明](https://dev-docs.kicad.org/en/import-formats/altium/index.html) · [Altium 工程设置](https://www.altium.com/documentation/altium-designer/accessing-defining-managing-project-options) |
+| **Go 运行时与标准库** | 随读取器二进制文件一并分发。基于当前源码构建应用时，打包脚本会一并复制 Go 的 BSD 三条款许可证及相关数学例程声明。[随附声明](#随附声明) · [随附声明](#随附声明) |
+| **Clay R6 示例及图纸** | 原理图出自 Michael Gubbels 的 Clay 硬件项目，示例取自 agni-samples，随附 MIT 许可证及版权声明。[示例来源](https://github.com/panyam/agni-samples/releases/tag/v0.1.22) · [随附声明](#随附声明) |
+
+**许可与免责声明**
+
+- SchView 自有部分目前尚未声明对外分发许可证，上述第三方许可证仅适用于各自对应的内容。
+- 本次核查仅针对当前版本及已识别的上游来源。AI 参与开发不替代第三方授权，源码层面的核查亦不足以作出无侵权或无法律冲突的保证。
+
+## 随附声明
+
+<details><summary>ThirdParty/Agni-LICENSE</summary>
+
+```text
+
+                                 Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
+
+   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+   1. Definitions.
+
+      "License" shall mean the terms and conditions for use, reproduction,
+      and distribution as defined by Sections 1 through 9 of this document.
+
+      "Licensor" shall mean the copyright owner or entity authorized by
+      the copyright owner that is granting the License.
+
+      "Legal Entity" shall mean the union of the acting entity and all
+      other entities that control, are controlled by, or are under common
+      control with that entity. For the purposes of this definition,
+      "control" means (i) the power, direct or indirect, to cause the
+      direction or management of such entity, whether by contract or
+      otherwise, or (ii) ownership of fifty percent (50%) or more of the
+      outstanding shares, or (iii) beneficial ownership of such entity.
+
+      "You" (or "Your") shall mean an individual or Legal Entity
+      exercising permissions granted by this License.
+
+      "Source" form shall mean the preferred form for making modifications,
+      including but not limited to software source code, documentation
+      source, and configuration files.
+
+      "Object" form shall mean any form resulting from mechanical
+      transformation or translation of a Source form, including but
+      not limited to compiled object code, generated documentation,
+      and conversions to other media types.
+
+      "Work" shall mean the work of authorship, whether in Source or
+      Object form, made available under the License, as indicated by a
+      copyright notice that is included in or attached to the work
+      (an example is provided in the Appendix below).
+
+      "Derivative Works" shall mean any work, whether in Source or Object
+      form, that is based on (or derived from) the Work and for which the
+      editorial revisions, annotations, elaborations, or other modifications
+      represent, as a whole, an original work of authorship. For the purposes
+      of this License, Derivative Works shall not include works that remain
+      separable from, or merely link (or bind by name) to the interfaces of,
+      the Work and Derivative Works thereof.
+
+      "Contribution" shall mean any work of authorship, including
+      the original version of the Work and any modifications or additions
+      to that Work or Derivative Works thereof, that is intentionally
+      submitted to Licensor for inclusion in the Work by the copyright owner
+      or by an individual or Legal Entity authorized to submit on behalf of
+      the copyright owner. For the purposes of this definition, "submitted"
+      means any form of electronic, verbal, or written communication sent
+      to the Licensor or its representatives, including but not limited to
+      communication on electronic mailing lists, source code control systems,
+      and issue tracking systems that are managed by, or on behalf of, the
+      Licensor for the purpose of discussing and improving the Work, but
+      excluding communication that is conspicuously marked or otherwise
+      designated in writing by the copyright owner as "Not a Contribution."
+
+      "Contributor" shall mean Licensor and any individual or Legal Entity
+      on behalf of whom a Contribution has been received by Licensor and
+      subsequently incorporated within the Work.
+
+   2. Grant of Copyright License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      copyright license to reproduce, prepare Derivative Works of,
+      publicly display, publicly perform, sublicense, and distribute the
+      Work and such Derivative Works in Source or Object form.
+
+   3. Grant of Patent License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      (except as stated in this section) patent license to make, have made,
+      use, offer to sell, sell, import, and otherwise transfer the Work,
+      where such license applies only to those patent claims licensable
+      by such Contributor that are necessarily infringed by their
+      Contribution(s) alone or by combination of their Contribution(s)
+      with the Work to which such Contribution(s) was submitted. If You
+      institute patent litigation against any entity (including a
+      cross-claim or counterclaim in a lawsuit) alleging that the Work
+      or a Contribution incorporated within the Work constitutes direct
+      or contributory patent infringement, then any patent licenses
+      granted to You under this License for that Work shall terminate
+      as of the date such litigation is filed.
+
+   4. Redistribution. You may reproduce and distribute copies of the
+      Work or Derivative Works thereof in any medium, with or without
+      modifications, and in Source or Object form, provided that You
+      meet the following conditions:
+
+      (a) You must give any other recipients of the Work or
+          Derivative Works a copy of this License; and
+
+      (b) You must cause any modified files to carry prominent notices
+          stating that You changed the files; and
+
+      (c) You must retain, in the Source form of any Derivative Works
+          that You distribute, all copyright, patent, trademark, and
+          attribution notices from the Source form of the Work,
+          excluding those notices that do not pertain to any part of
+          the Derivative Works; and
+
+      (d) If the Work includes a "NOTICE" text file as part of its
+          distribution, then any Derivative Works that You distribute must
+          include a readable copy of the attribution notices contained
+          within such NOTICE file, excluding those notices that do not
+          pertain to any part of the Derivative Works, in at least one
+          of the following places: within a NOTICE text file distributed
+          as part of the Derivative Works; within the Source form or
+          documentation, if provided along with the Derivative Works; or,
+          within a display generated by the Derivative Works, if and
+          wherever such third-party notices normally appear. The contents
+          of the NOTICE file are for informational purposes only and
+          do not modify the License. You may add Your own attribution
+          notices within Derivative Works that You distribute, alongside
+          or as an addendum to the NOTICE text from the Work, provided
+          that such additional attribution notices cannot be construed
+          as modifying the License.
+
+      You may add Your own copyright statement to Your modifications and
+      may provide additional or different license terms and conditions
+      for use, reproduction, or distribution of Your modifications, or
+      for any such Derivative Works as a whole, provided Your use,
+      reproduction, and distribution of the Work otherwise complies with
+      the conditions stated in this License.
+
+   5. Submission of Contributions. Unless You explicitly state otherwise,
+      any Contribution intentionally submitted for inclusion in the Work
+      by You to the Licensor shall be under the terms and conditions of
+      this License, without any additional terms or conditions.
+      Notwithstanding the above, nothing herein shall supersede or modify
+      the terms of any separate license agreement you may have executed
+      with Licensor regarding such Contributions.
+
+   6. Trademarks. This License does not grant permission to use the trade
+      names, trademarks, service marks, or product names of the Licensor,
+      except as required for reasonable and customary use in describing the
+      origin of the Work and reproducing the content of the NOTICE file.
+
+   7. Disclaimer of Warranty. Unless required by applicable law or
+      agreed to in writing, Licensor provides the Work (and each
+      Contributor provides its Contributions) on an "AS IS" BASIS,
+      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+      implied, including, without limitation, any warranties or conditions
+      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+      PARTICULAR PURPOSE. You are solely responsible for determining the
+      appropriateness of using or redistributing the Work and assume any
+      risks associated with Your exercise of permissions under this License.
+
+   8. Limitation of Liability. In no event and under no legal theory,
+      whether in tort (including negligence), contract, or otherwise,
+      unless required by applicable law (such as deliberate and grossly
+      negligent acts) or agreed to in writing, shall any Contributor be
+      liable to You for damages, including any direct, indirect, special,
+      incidental, or consequential damages of any character arising as a
+      result of this License or out of the use or inability to use the
+      Work (including but not limited to damages for loss of goodwill,
+      work stoppage, computer failure or malfunction, or any and all
+      other commercial damages or losses), even if such Contributor
+      has been advised of the possibility of such damages.
+
+   9. Accepting Warranty or Additional Liability. While redistributing
+      the Work or Derivative Works thereof, You may choose to offer,
+      and charge a fee for, acceptance of support, warranty, indemnity,
+      or other liability obligations and/or rights consistent with this
+      License. However, in accepting such obligations, You may act only
+      on Your own behalf and on Your sole responsibility, not on behalf
+      of any other Contributor, and only if You agree to indemnify,
+      defend, and hold each Contributor harmless for any liability
+      incurred by, or claims asserted against, such Contributor by reason
+      of your accepting any such warranty or additional liability.
+
+   END OF TERMS AND CONDITIONS
+
+   APPENDIX: How to apply the Apache License to your work.
+
+      To apply the Apache License to your work, attach the following
+      boilerplate notice, with the fields enclosed by brackets "[]"
+      replaced with your own identifying information. (Don't include
+      the brackets!)  The text should be enclosed in the appropriate
+      comment syntax for the file format. We also recommend that a
+      file or class name and description of purpose be included on the
+      same "printed page" as the copyright notice for easier
+      identification within third-party archives.
+
+   Copyright [yyyy] [name of copyright owner]
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+```
+
+</details>
+
+<details><summary>ThirdParty/Agni-NOTICE</summary>
+
+```text
+Agni
+Copyright 2026 Sri Panyam
+
+This product is licensed under the Apache License, Version 2.0 (the "License");
+see the LICENSE file in this repository for the full text.
+
+This product includes software developed by Sri Panyam and contributors to
+the Agni project.
+
+docsite/static/designs/jetson-power.svg is rendered from the Antmicro baseboard for
+Jetson AGX Thor, Copyright (c) 2025-2026 Antmicro, licensed under the Apache License,
+Version 2.0. The board's design files are fetched into tools/samples/ and are not
+committed here, apart from three small cuts. readers/kicad/testdata/orient-jetson-caps.kicad_sch
+and orient-jetson-fet.kicad_sch each keep a few parts of one sheet (USB Debug, PD and Power),
+unchanged. examples/cross-probe-project/boards/jetson-cut keeps nineteen parts of those two sheets
+with the board's footprints and copper around them, cut by tools/kicadcut, which drops footprint
+artwork on the User layers and renames the board's nets to the cut schematic's.
+examples/cross-probe-project/boards/jetson-cut-odb/jetson-cut.odb.7z is that cut's board, exported
+by kicad-cli as an ODB++ job and packed by 7-Zip. All four are under the same copyright and licence.
+
+internal/geomath/earcut.go ports mapbox's earcut (https://github.com/mapbox/earcut) v3.2.4 to Go,
+and internal/geomath/testdata/earcut holds that release's test fixtures and expected.json,
+unchanged. Copyright (c) 2026, Mapbox, licensed under the ISC License, whose text is in
+internal/geomath/testdata/earcut/LICENSE and at the head of earcut.go.
+
+internal/geomath/testdata/jetson-plane-ring.json is one inner plane fill from kicad-cli's ODB++
+export of the same Antmicro Jetson AGX Thor baseboard, as one ring of points in nanometres, under
+the same copyright and licence.
+```
+
+</details>
+
+<details><summary>ThirdParty/Go-LICENSE</summary>
+
+```text
+Copyright 2009 The Go Authors.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of Google LLC nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+</details>
+
+<details><summary>ThirdParty/Go-NOTICE</summary>
+
+```text
+Go math package notices
+
+Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+
+Developed at SunPro, a Sun Microsystems, Inc. business.
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
+
+Cephes Math Library Release 2.8:  June, 2000
+Copyright 1984, 1987, 1989, 1992, 2000 by Stephen L. Moshier
+
+The readme file at http://netlib.sandia.gov/cephes/ says:
+   Some software in this archive may be from the book _Methods and
+Programs for Mathematical Functions_ (Prentice-Hall or Simon & Schuster
+International, 1989) or from the Cephes Mathematical Library, a
+commercial product. In either event, it is copyrighted by the author.
+What you see here may be used freely but it comes with no support or
+guarantee.
+
+  The two known misprints in the book are repaired here in the
+source listings for the gamma function and the incomplete beta
+integral.
+
+  Stephen L. Moshier
+  moshier@na-net.ornl.gov
+```
+
+</details>
+
+<details><summary>Samples/ClayR6/LICENSE</summary>
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2014 Michael Gubbels
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+</details>
+
