@@ -1,9 +1,22 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+@MainActor final class CanvasViewport: ObservableObject {
+  @Published fileprivate(set) var value = Viewport()
+}
+
 @MainActor final class Workspace: ObservableObject {
   @Published private(set) var index: Index?
-  @Published var view = Viewport()
+  let viewport = CanvasViewport()
+  var view: Viewport {
+    get { viewport.value }
+    set {
+      let old = viewport.value
+      guard newValue != old else { return }
+      if old.page != newValue.page || old.selected != newValue.selected { objectWillChange.send() }
+      viewport.value = newValue
+    }
+  }
   @Published var query = "" { didSet { refreshSearch() } }
   @Published var boardSearchTypes: Set<BoardSearchType> = [.reference] { didSet { refreshSearch() } }
   @Published var results: [Target] = []
@@ -37,9 +50,17 @@ import UniformTypeIdentifiers
     results = index?.search(query, boardTypes: boardSearchTypes) ?? []
   }
   var canCloseFile: Bool { index != nil || busy }
-  var page: Sheet? { index?.model.pages[view.page] }
+  var page: Sheet? {
+    guard let pages = index?.model.pages, pages.indices.contains(view.page) else { return nil }
+    return pages[view.page]
+  }
   var isBoard: Bool { page?.layers != nil }
-  var selection: DrawingItem? { view.selected.flatMap { page?.items[$0] } }
+  var selection: DrawingItem? {
+    guard let items = page?.items, let i = view.selected, items.indices.contains(i) else {
+      return nil
+    }
+    return items[i]
+  }
   var allWarnings: [String] {
     index?.model.pages.flatMap { p in p.warnings.map { p.breadcrumb + " · " + $0.localized() } }
       ?? []
@@ -163,8 +184,8 @@ import UniformTypeIdentifiers
   }
   func fit() {
     guard let p = page else { return }
-    view.center = CGPoint(x: p.width / 2, y: p.height / 2)
-    view.zoom = 1
+    view = Viewport(page: view.page, selected: view.selected,
+                    center: CGPoint(x: p.width / 2, y: p.height / 2), zoom: 1)
   }
   private func navigate(to destination: Viewport) {
     if view != destination {
@@ -186,8 +207,12 @@ import UniformTypeIdentifiers
     guard p.items.indices.contains(target.item) else { return }
     let obj = p.items[target.item]
     let box = obj.kind == "legend" ? BoardDrawing.textBounds(obj) : obj.bounds
-    let center =
-      obj.kind == "pin" && !obj.isHidden ? obj.vertices[0] : CGPoint(x: box.midX, y: box.midY)
+    let center: CGPoint
+    if obj.kind == "pin", !obj.isHidden, let hot = obj.points.first {
+      center = hot
+    } else {
+      center = CGPoint(x: box.midX, y: box.midY)
+    }
     let size = max(box.width / max(1, p.width), box.height / max(1, p.height))
     let board = p.layers != nil
     let zoom = min(board ? 12 : 6, max(1.4, (board ? 0.24 : 0.5) / max(0.001, size)))
@@ -197,8 +222,10 @@ import UniformTypeIdentifiers
   }
   func boardItemVisible(_ item: DrawingItem) -> Bool {
     guard let layer = item.layer else { return false }
-    if let ref = item.ref, hiddenComponents.contains(ref) { return false }
-    return !hiddenLayers.contains(layer) && !hiddenObjects.contains(BoardObject(item: item)?.rawValue ?? item.kind)
+    return boardVisibility.shows(layer: layer, ref: item.ref, object: BoardObject(item: item)?.rawValue ?? item.kind)
+  }
+  var boardVisibility: BoardVisibility {
+    BoardVisibility(layers: hiddenLayers, components: hiddenComponents, objects: hiddenObjects)
   }
   private func revealBoardItem(_ item: DrawingItem) {
     guard let layer = item.layer else { return }
@@ -207,7 +234,8 @@ import UniformTypeIdentifiers
     hiddenObjects.remove(BoardObject(item: item)?.rawValue ?? item.kind)
   }
   func choose(_ i: Int) {
-    if selection?.net != page?.items[i].net { activeNet = nil }
+    guard let items = page?.items, items.indices.contains(i) else { return }
+    if selection?.net != items[i].net { activeNet = nil }
     view.selected = i
     candidates = []
     preview = nil

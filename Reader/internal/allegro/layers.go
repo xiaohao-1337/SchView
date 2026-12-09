@@ -12,8 +12,10 @@ const multiLayer = 1 << 16
 
 func (db *database) copperCount() int {
 	list := db.records[db.layerMap[6]]
-	if len(list) > 4 && list[0] == 0x2a && list.u16(2) > 0 {
-		return list.u16(2)
+	if len(list) > 4 && list[0] == 0x2a {
+		if n := list.u16(2); n > 0 && n <= 256 {
+			return n
+		}
 	}
 	return 2
 }

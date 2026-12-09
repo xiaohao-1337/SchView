@@ -44,6 +44,7 @@ type Document struct {
 	Pages          []*Sheet
 	Nets           map[int]string
 	Files          map[string]string
+	FileTargets    map[string]string `json:",omitempty"`
 }
 
 func (s *Sheet) Add(kind string, pts ...XY) *Item {

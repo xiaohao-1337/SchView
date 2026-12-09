@@ -13,11 +13,18 @@ import (
 )
 
 type importer struct {
-	doc    *Document
-	graph  *graph
-	roots  []string
-	loaded map[string]*dsn
-	active map[string]bool
+	doc                   *Document
+	graph                 *graph
+	projectDir, extraRoot string
+	origins               map[string]string // candidate path to original path, empty when shared
+	loaded                map[string]*dsn
+	active                map[string]bool
+}
+
+type designFolder struct {
+	*dsn
+	original string // expected design path before relocation
+	folder   string
 }
 
 func Read(file, extraRoot string) (*Document, error) {
@@ -29,8 +36,9 @@ func Read(file, extraRoot string) (*Document, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := &Document{Parser: Version, Nets: map[int]string{}, Files: map[string]string{}}
-	imp := &importer{d, newGraph(), []string{filepath.Dir(file)}, map[string]*dsn{}, map[string]bool{}}
+	d := &Document{Parser: Version, Nets: map[int]string{}, Files: map[string]string{}, FileTargets: map[string]string{}}
+	imp := &importer{doc: d, graph: newGraph(), projectDir: filepath.Dir(file),
+		loaded: map[string]*dsn{}, active: map[string]bool{}}
 	if extraRoot != "" {
 		r, e := filepath.Abs(extraRoot)
 		if e != nil {
@@ -40,61 +48,156 @@ func Read(file, extraRoot string) (*Document, error) {
 		if e != nil {
 			return nil, e
 		}
-		imp.roots = append(imp.roots, r)
+		imp.extraRoot = r
+		imp.origins = map[string]string{}
 	}
-	top, err := imp.open(file)
+	top, err := imp.open(file, false)
 	if err != nil {
 		return nil, err
 	}
 	d.Format = fmt.Sprintf("%d.%d", top.lib.major, top.lib.minor)
-	if err = imp.walk(top, top.root, "/", top.occ, 0); err != nil {
+	start := designFolder{top, file, top.root}
+	if imp.extraRoot != "" {
+		if err := imp.collectReferences(start, map[designFolder]bool{}); err != nil {
+			return nil, err
+		}
+	}
+	if err = imp.walk(start, "/", top.occ, 0); err != nil {
 		return nil, err
 	}
 	imp.graph.finish(d)
 	return d, nil
 }
-func (i *importer) open(file string) (*dsn, error) {
-	if cached := i.loaded[file]; cached != nil {
-		return cached, nil
-	}
-	b, err := os.ReadFile(file)
+func (i *importer) open(matched string, collecting bool) (*dsn, error) {
+	real, err := filepath.EvalSymlinks(matched)
 	if err != nil {
 		return nil, err
 	}
-	i.doc.Files[file] = fmt.Sprintf("%x", sha256.Sum256(b))
-	d, err := load(b, file)
-	if err == nil {
-		i.loaded[file] = d
+	d := i.loaded[real]
+	if d == nil {
+		b, err := os.ReadFile(real)
+		if err != nil {
+			return nil, err
+		}
+		d, err = load(b, real)
+		if err != nil {
+			return nil, err
+		}
+		d.digest = fmt.Sprintf("%x", sha256.Sum256(b))
+		i.loaded[real] = d
 	}
-	return d, err
+	if !collecting {
+		i.doc.Files[real] = d.digest
+		i.doc.FileTargets[matched] = real
+	}
+	return d, nil
 }
 
-func (i *importer) resolve(from, ref string) (string, error) {
-	ref = filepath.FromSlash(strings.ReplaceAll(ref, "\\", "/"))
-	names := []string{filepath.Join(filepath.Dir(from), ref)}
-	if len(i.roots) > 1 {
-		base := i.roots[1]
-		names = append(names, filepath.Join(base, ref), filepath.Join(base, filepath.Base(ref)))
+func referencePath(from, ref string) string {
+	if filepath.IsAbs(ref) {
+		return filepath.Clean(ref)
 	}
-	for _, p := range names {
-		p, e := inputfile.MatchCase(p)
-		if e != nil {
-			continue
+	return filepath.Join(filepath.Dir(from), ref)
+}
+
+func (i *importer) child(parent designFolder, bl block, collecting bool) (designFolder, error) {
+	child := parent
+	child.folder = strings.ToLower(bl.folder)
+	if bl.file != "" {
+		ref := filepath.FromSlash(strings.ReplaceAll(bl.file, "\\", "/"))
+		original := referencePath(parent.original, ref)
+		matched, err := i.resolve(parent, ref, original, collecting)
+		if err != nil {
+			return child, err
 		}
-		real, e := filepath.EvalSymlinks(p)
-		if e != nil {
-			continue
+		child.dsn, err = i.open(matched, collecting)
+		if err != nil {
+			return child, err
 		}
-		for _, r := range i.roots {
-			rel, e := filepath.Rel(r, real)
-			if e == nil && filepath.IsLocal(rel) {
-				return p, nil
+		child.original = original
+		if strings.EqualFold(matched, original) {
+			// Dependencies of a design opened through a symlink live beside its target.
+			child.original = child.name
+		}
+	}
+	if child.folder == "" || (bl.file != "" && len(child.folders) == 1 && child.folders[child.folder] == nil) {
+		child.folder = child.root
+	}
+	return child, nil
+}
+
+func (i *importer) resolve(parent designFolder, ref, original string, collecting bool) (string, error) {
+	paths := []string{original}
+	exact := len(paths)
+	originKey := strings.ToLower(original)
+	if i.extraRoot != "" {
+		rel, err := filepath.Rel(i.projectDir, original)
+		if err != nil {
+			return "", err
+		}
+		paths = append(paths, filepath.Join(i.extraRoot, rel))
+		exact = len(paths)
+		paths = append(paths, referencePath(parent.name, ref), filepath.Join(i.extraRoot, ref), filepath.Join(i.extraRoot, filepath.Base(ref)))
+		if collecting {
+			for _, path := range paths {
+				key := strings.ToLower(path)
+				if prev, ok := i.origins[key]; ok && prev != originKey {
+					i.origins[key] = ""
+				} else {
+					i.origins[key] = originKey
+				}
 			}
 		}
 	}
+	ambiguous := false
+	for n, path := range paths {
+		if n >= exact && !collecting && i.origins[strings.ToLower(path)] != originKey {
+			ambiguous = true
+			continue
+		}
+		matched, err := inputfile.MatchCase(path)
+		if err == nil {
+			// MatchCase can return a directory entry whose symlink target is missing.
+			if _, err = os.Stat(matched); err == nil {
+				return matched, nil
+			}
+		}
+		if !os.IsNotExist(err) {
+			return "", err
+		}
+	}
+	if ambiguous {
+		return "", diagnostic.New("Multiple sheets share this filename. Locate %@ by its project-relative path.", original)
+	}
 	return "", diagnostic.New("Dependency %@ was not found. Choose the subsheet folder to locate it.", ref)
 }
-func (i *importer) walk(d *dsn, folder, path string, sc *scope, depth int) error {
+
+// Collect candidate references before using any basename fallback to build the netlist.
+func (i *importer) collectReferences(s designFolder, seen map[designFolder]bool) error {
+	key := s.name + "\x00" + s.folder
+	if seen[s] || i.active[key] || len(i.active) > 64 {
+		return nil
+	}
+	if len(seen) > 10000 {
+		return diagnostic.New("Too many sheet instances.")
+	}
+	seen[s], i.active[key] = true, true
+	defer delete(i.active, key)
+	for _, pg := range s.folders[s.folder] {
+		for _, bl := range pg.blocks {
+			child, err := i.child(s, bl, true)
+			if err == nil {
+				if err := i.collectReferences(child, seen); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (i *importer) walk(design designFolder, path string, sc *scope, depth int) error {
+	d, folder := design.dsn, design.folder
 	key := d.name + "\x00" + folder
 	if i.active[key] || depth > 64 {
 		return diagnostic.New("Subsheet hierarchy contains a cycle or is too deep.")
@@ -132,21 +235,9 @@ func (i *importer) walk(d *dsn, folder, path string, sc *scope, depth int) error
 			}
 			childPath := strings.TrimSuffix(path, "/") + "/" + ref
 			ctx.block(bl, childPath, ref)
-			child := d
-			var err error
-			if bl.file != "" {
-				var file string
-				file, err = i.resolve(d.name, bl.file)
-				if err == nil {
-					child, err = i.open(file)
-				}
-			}
+			child, err := i.child(design, bl, false)
 			if err == nil {
-				childFolder := strings.ToLower(bl.folder)
-				if childFolder == "" || (bl.file != "" && len(child.folders) == 1 && child.folders[childFolder] == nil) {
-					childFolder = child.root
-				}
-				err = i.walk(child, childFolder, childPath, nested, depth+1)
+				err = i.walk(child, childPath, nested, depth+1)
 			}
 			if err != nil {
 				msg := diagnostic.Wrap("%@", err, childPath)

@@ -42,7 +42,7 @@ func (s *sheetBuilder) loc(r record) xy                { return s.point(r, "LOCA
 func (s *sheetBuilder) corner(r record) xy             { return s.point(r, "CORNER.X", "CORNER.Y") }
 func (s *sheetBuilder) vertices(r record) ([]xy, error) {
 	n := r.number("LOCATIONCOUNT")
-	if n < 2 || n > len(r) {
+	if n < 2 || n > max(64, 2*len(r)) {
 		return nil, diagnostic.New("Invalid vertex count for object %@.", r["RECORD"])
 	}
 	v := make([]xy, n)
@@ -90,7 +90,8 @@ func (s *sheetBuilder) pin(r record, c *component) {
 	if flags&4 != 0 || r["ISHIDDEN"] == "T" {
 		it.Status = "hidden"
 		if name := r.text("HIDDENNETNAME"); name != "" {
-			s.nets.Join(it.Net, s.nets.identifier(s.Source, "power", name))
+			// Hidden power pins retain project scope in strict hierarchical designs.
+			s.nets.Join(it.Net, s.nets.identifier("", "power", name))
 		} else {
 			s.Warn(diagnostic.New("Check the implicit connections of hidden pins."))
 		}
@@ -152,6 +153,29 @@ func (s *sheetBuilder) power(r record) {
 		}
 		s.label("alias", r.text("TEXT"), at, h, 0, align).Net = net
 	}
+}
+
+func (s *sheetBuilder) port(r record) {
+	origin := s.loc(r)
+	direction := 0
+	if r.number("STYLE") >= 4 { // Vertical port styles extend towards increasing source Y.
+		direction = 1
+	}
+	end := moved(origin, dirs[direction], r.coord("WIDTH"))
+	name := r.text("NAME")
+	net := s.nets.identifier(s.Source, "port", name)
+	// Without a stored ConnectedEnd, the sheet wiring determines which ends connect.
+	ends := 3
+	if r["CONNECTEDEND"] != "" {
+		ends = r.number("CONNECTEDEND")
+	}
+	if ends&1 != 0 {
+		s.contacts = append(s.contacts, contact{origin, net})
+	}
+	if ends&2 != 0 && (end != origin || ends&1 == 0) {
+		s.contacts = append(s.contacts, contact{end, net})
+	}
+	s.label("alias", name, origin, s.font(r), direction, "").Net = net
 }
 
 func (s *sheetBuilder) graphic(r record, c *component) error {
@@ -305,15 +329,12 @@ func projectSheet(page *schematic.Sheet, rows []record, n *networks) error {
 			}
 		case "17":
 			s.power(r)
-		case "25", "18":
+		case "18":
+			s.port(r)
+		case "25":
 			p := s.loc(r)
-			kind := "label"
 			name := r.text("TEXT")
-			if r["RECORD"] == "18" {
-				kind = "port"
-				name = r.text("NAME")
-			}
-			net := n.identifier(s.Source, kind, name)
+			net := n.identifier(s.Source, "label", name)
 			s.contacts = append(s.contacts, contact{p, net})
 			s.label("alias", name, p, s.font(r), r.number("ORIENTATION")&3, "").Net = net
 		case "26", "27":

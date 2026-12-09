@@ -1,6 +1,6 @@
 // Placed-object field mappings adapted from TRACE Boardviewer, commit
 // 4082c45bf2ab58f6ff3edbcfc1272bcf189c2be7. Copyright (c) 2026 TRACE Boardviewer contributors.
-// MIT license: ThirdParty/TRACE-LICENSE. Layered graphics and navigation added for SchView.
+// MIT license: README.md and ThirdParty/TRACE-LICENSE. Layered graphics and navigation added for SchView.
 // Geometry follows the public Allegro format notes at
 // https://dev-docs.kicad.org/en/import-formats/allegro/
 package allegro
@@ -47,7 +47,7 @@ type board struct {
 }
 
 func (db *database) point(r block, i int) schematic.XY {
-	return schematic.XY{r.signed(i) / db.divisor, -r.signed(i+4) / db.divisor}
+	return schematic.XY{r.signed(i) / db.countsPerMil, -r.signed(i+4) / db.countsPerMil}
 }
 func (db *database) typed(key int, tag byte) block {
 	if r := db.records[key]; len(r) > 0 && r[0] == tag {
@@ -124,7 +124,7 @@ func (b *board) collect() {
 					count, first, stride = r.u32(12), 28, 32
 				}
 				for i := 0; i < count; i++ {
-					b.fonts = append(b.fonts, r.signed(first+i*stride+8)/b.divisor)
+					b.fonts = append(b.fonts, r.signed(first+i*stride+8)/b.countsPerMil)
 				}
 			}
 		}
@@ -216,7 +216,7 @@ func (b *board) segment(r block) {
 	if inst := b.typed(parent.u32(12), 0x2d); inst != nil {
 		it.Ref = b.ref(inst)
 	}
-	it.StrokeWidth = math.Abs(r.signed(b.segmentPosition-4)) / b.divisor
+	it.StrokeWidth = math.Abs(r.signed(b.segmentPosition-4)) / b.countsPerMil
 	if r[0] == 1 {
 		it.Points = b.arc(r, it.Points)
 	}
@@ -226,7 +226,7 @@ func (b *board) segment(r block) {
 func (b *board) arc(r block, ends []schematic.XY) []schematic.XY {
 	base := b.segmentPosition + 16
 	value := func(off int) float64 {
-		return math.Float64frombits(uint64(r.u32(off))<<32|uint64(r.u32(off+4))) / b.divisor
+		return math.Float64frombits(uint64(r.u32(off))<<32|uint64(r.u32(off+4))) / b.countsPerMil
 	}
 	x, y, radius := value(base), -value(base+8), value(base+16)
 	if !(radius > 0 && radius < 1e8 && math.Abs(x) < 1e8 && math.Abs(y) < 1e8) {
@@ -285,7 +285,7 @@ func (b *board) via(r block) {
 	it := b.page.Add("via", a, z)
 	it.Layer, it.Filled, it.Net = multiLayer, true, b.net(r.u32(12))
 	if stack := b.typed(r.u32(b.viaStack), 0x1c); stack != nil {
-		it.Hole = float64(stack.u32(b.drill)) / b.divisor
+		it.Hole = float64(stack.u32(b.drill)) / b.countsPerMil
 	}
 }
 func (b *board) label(r block, ext int) {

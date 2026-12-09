@@ -1,4 +1,4 @@
-// Adapted for SchView from Agni v0.15.14. See ThirdParty/Agni-NOTICE.
+// Adapted for SchView from Agni v0.15.14 (Apache-2.0). See README.md and ThirdParty/Agni-NOTICE.
 
 // Package cfb reads storages and streams from an MS-CFB container.
 package cfb

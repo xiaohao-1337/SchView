@@ -3,7 +3,7 @@ import AppKit
 struct DrawingItem: Decodable {
   var image: Data?
   var kind: String
-  var points: [[Double]]
+  var points: [CGPoint]
   var text: String?
   var ref: String?
   var number: String?
@@ -36,15 +36,13 @@ struct DrawingItem: Decodable {
     default: return false
     }
   }
-  var vertices: [CGPoint] { points.map { CGPoint(x: $0[0], y: $0[1]) } }
   var bounds: CGRect {
-    let v = vertices
-    guard let first = v.first else { return .zero }
+    guard let first = points.first else { return .zero }
     var x = first.x
     var y = first.y
     var r = x
     var b = y
-    for p in v.dropFirst() {
+    for p in points.dropFirst() {
       x = min(x, p.x)
       y = min(y, p.y)
       r = max(r, p.x)
@@ -114,15 +112,20 @@ struct Schematic: Decodable {
   var pages: [Sheet]
   var nets: [String: String]
   var files: [String: String]
+  var fileTargets: [String: String]?
   func netName(_ id: Int) -> String {
     if let name = nets[String(id)], !name.isEmpty { return name }
     return L10n.text("Unnamed #%@", String(id))
   }
   static func decode(_ data: Data) throws -> Self {
     let decoder = JSONDecoder()
+    var keys: [String: Key] = [:]
     decoder.keyDecodingStrategy = .custom { path in
       let s = path.last!.stringValue
-      return Key(stringValue: s.prefix(1).lowercased() + s.dropFirst())!
+      if let key = keys[s] { return key }
+      let key = Key(stringValue: s.prefix(1).lowercased() + s.dropFirst())!
+      keys[s] = key
+      return key
     }
     return try decoder.decode(Self.self, from: data)
   }

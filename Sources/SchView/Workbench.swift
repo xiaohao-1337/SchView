@@ -2,6 +2,15 @@ import SwiftUI
 
 extension Notification.Name { static let focusSchSearch = Notification.Name("SchView.focusSearch") }
 
+private struct ZoomPercentage: View {
+  @ObservedObject var viewport: CanvasViewport
+
+  var body: some View {
+    Text(viewport.value.zoom.formatted(.percent.precision(.fractionLength(0))))
+      .monospacedDigit().font(.caption)
+  }
+}
+
 struct Workbench: View {
   @ObservedObject var work: Workspace
   @FocusState private var searchFocus: Bool
@@ -40,8 +49,9 @@ struct Workbench: View {
           }
           Text(index.cached ? L10n.text("Index reused") : L10n.text("Index built"))
           Spacer()
-          if !work.allWarnings.isEmpty {
-            Button(L10n.text("Import warnings · %@", String(work.allWarnings.count))) {
+          let warnings = index.model.pages.reduce(0) { $0 + $1.warnings.count }
+          if warnings > 0 {
+            Button(L10n.text("Import warnings · %@", String(warnings))) {
               work.diagnostics = true
             }
             .buttonStyle(.link)
@@ -110,12 +120,12 @@ struct Workbench: View {
       ToolbarItem(placement: .primaryAction) { LanguageMenu(work: work) }
       ToolbarItem { if let file = work.source { Text(file.lastPathComponent).font(.headline) } }
     }
-    .onChange(of: work.source) { _ in
+    .onChange(of: work.index.map(ObjectIdentifier.init)) { loaded in
       panels.showBoardSearchTypes = false
-      guard work.isBoard else { return }
-      for side in Sidebar.allCases where !panels.visible.contains(side) { panels.toggle(side) }
       panels.showObjectFilters = false
       panels.referenceFilter = ""
+      guard loaded != nil, work.isBoard || panels.visible.isEmpty else { return }
+      for side in Sidebar.allCases where !panels.visible.contains(side) { panels.toggle(side) }
     }
     .onReceive(NotificationCenter.default.publisher(for: .focusSchSearch)) { _ in
       guard work.index != nil else { return }
@@ -188,8 +198,7 @@ struct Workbench: View {
         } label: {
           Image(systemName: "minus.magnifyingglass").accessibilityLabel(L10n.text("Zoom Out"))
         }
-        Text(work.view.zoom.formatted(.percent.precision(.fractionLength(0))))
-          .monospacedDigit().font(.caption)
+        ZoomPercentage(viewport: work.viewport)
         Button {
           work.view.zoom = min(40, work.view.zoom * 1.4)
         } label: {
@@ -217,6 +226,9 @@ struct Workbench: View {
       TextField(placeholder, text: $work.query).textFieldStyle(
         .plain
       ).focused($searchFocus)
+        .onSubmit {
+          if work.results.count == 1, let target = work.results.first { work.jump(target) }
+        }
       if !work.query.isEmpty { clearSearchButton }
     }.padding(8).background(.background, in: RoundedRectangle(cornerRadius: 7)).padding(10)
   }

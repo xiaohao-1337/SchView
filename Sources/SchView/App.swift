@@ -4,10 +4,12 @@ import SwiftUI
 @MainActor final class FileOpenDelegate: NSObject, NSApplicationDelegate {
   static let workspace = Workspace()
   func applicationDidFinishLaunching(_ notification: Notification) {
-    let args = CommandLine.arguments.dropFirst()
-    if args.first == "--reopen-schematic", let path = args.dropFirst().first {
-      let root = args.dropFirst(2).first.map { URL(fileURLWithPath: $0) }
-      Self.workspace.open(URL(fileURLWithPath: path), root: root)
+    let args = Array(CommandLine.arguments.dropFirst())
+    if let i = args.firstIndex(of: "--reopen-schematic"), i + 1 < args.count {
+      let root = args.firstIndex(of: "--reopen-root").flatMap {
+        $0 + 1 < args.count ? URL(fileURLWithPath: args[$0 + 1]) : nil
+      }
+      Self.workspace.open(URL(fileURLWithPath: args[i + 1]), root: root)
     }
   }
   func application(_ application: NSApplication, open urls: [URL]) {

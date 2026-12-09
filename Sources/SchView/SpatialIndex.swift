@@ -15,7 +15,7 @@ struct PageSpatialIndex {
   }
 }
 
-/// Bounds-based lookup shared by electrical hit testing and sheet label placement.
+/// Candidate lookup for hit testing, label placement and painting.
 struct SpatialGrid {
   private struct Cell: Hashable { let x, y: Int }
   private var buckets: [Cell: [Int]] = [:]
@@ -31,8 +31,13 @@ struct SpatialGrid {
     }
   }
   private func cells(_ box: CGRect) -> (ClosedRange<Int>, ClosedRange<Int>) {
-    func bin(_ n: Double) -> Int { Int(floor(n / grid)) }
-    return (bin(box.minX)...bin(box.maxX), bin(box.minY)...bin(box.maxY))
+    func bin(_ n: Double) -> Int {
+      guard n.isFinite else { return 0 }
+      return Int(max(-1_000_000_000, min(1_000_000_000, floor(n / grid))))
+    }
+    let x0 = bin(box.minX), x1 = max(x0, bin(box.maxX))
+    let y0 = bin(box.minY), y1 = max(y0, bin(box.maxY))
+    return (x0...x1, y0...y1)
   }
   func candidates(in box: CGRect) -> [Int] {
     let (xs, ys) = cells(box)
@@ -47,5 +52,34 @@ struct SpatialGrid {
       }
     }
     return found.sorted()
+  }
+}
+
+/// Keeps paint order for overlapping items while skipping offscreen regions.
+struct DrawingRegions<Element> {
+  private var grid = SpatialGrid()
+  private var entries: [(element: Element, bounds: CGRect)] = []
+  private var extent = CGRect.null
+
+  mutating func append(_ element: Element, in bounds: CGRect) {
+    grid.insert(entries.count, in: bounds)
+    entries.append((element, bounds))
+    extent = extent.union(bounds)
+  }
+
+  func forEach(in rect: CGRect, _ draw: (Element, CGRect) -> Void) {
+    let overlap = extent.intersection(rect)
+    guard !overlap.isNull else { return }
+    // Scanning in paint order costs less than collecting and sorting most of the grid.
+    if rect.contains(extent) {
+      for entry in entries { draw(entry.element, entry.bounds) }
+    } else if overlap.width >= extent.width / 2 && overlap.height >= extent.height / 2 {
+      for entry in entries where entry.bounds.intersects(rect) { draw(entry.element, entry.bounds) }
+    } else {
+      for i in grid.candidates(in: overlap) {
+        let entry = entries[i]
+        if entry.bounds.intersects(rect) { draw(entry.element, entry.bounds) }
+      }
+    }
   }
 }

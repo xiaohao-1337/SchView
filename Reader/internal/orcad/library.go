@@ -1,4 +1,4 @@
-// Adapted for SchView from Agni v0.15.14. See ThirdParty/Agni-NOTICE.
+// Adapted for SchView from Agni v0.15.14 (Apache-2.0). See README.md and ThirdParty/Agni-NOTICE.
 package orcad
 
 import (
@@ -75,7 +75,7 @@ func parseLibrary(b []byte) (*library, error) {
 	c.p = 32
 	l := &library{major: c.u16(), minor: c.u16()}
 	if c.err == nil && l.major < minVersionMajor {
-		return nil, diagnostic.New("an OrCAD Capture design in the legacy format %@.%@, which agni does not read", l.major, l.minor)
+		return nil, diagnostic.New("an OrCAD Capture design in the legacy format %@.%@, which SchView does not read", l.major, l.minor)
 	}
 	c.skip(12) // created, modified, four zero bytes
 	fonts := int(c.u16())
@@ -83,9 +83,8 @@ func parseLibrary(b []byte) (*library, error) {
 		c.fail("font count %@", fonts)
 	}
 	for i := 0; i < fonts-1 && c.err == nil; i++ {
-		start := c.p
 		l.fonts = append(l.fonts, c.i32())
-		c.p = start + logfontSize
+		c.skip(logfontSize - 4)
 	}
 	c.skip(2 * int(c.u16())) // the design template's font assignments
 	c.skip(8)

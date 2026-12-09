@@ -1,4 +1,4 @@
-// Adapted for SchView from Agni v0.15.14. See ThirdParty/Agni-NOTICE.
+// Adapted for SchView from Agni v0.15.14 (Apache-2.0). See README.md and ThirdParty/Agni-NOTICE.
 package orcad
 
 import (
@@ -13,6 +13,7 @@ import (
 // dsn is one loaded .DSN.
 type dsn struct {
 	name        string
+	digest      string
 	lib         *library
 	cache       *cache
 	folderNames map[string]string
@@ -90,7 +91,11 @@ func load(b []byte, name string) (*dsn, error) {
 		}
 	}
 	d.root = strings.ToLower(rootFolder)
-	if hb, ok, err := f.Stream("Views/" + rootFolder + "/Hierarchy/Hierarchy"); err == nil && ok {
+	hb, ok, err := f.Stream("Views/" + rootFolder + "/Hierarchy/Hierarchy")
+	if err != nil {
+		return nil, diagnostic.Wrap("%@", err, path.Base(name))
+	}
+	if ok {
 		if d.occ, err = parseHierarchy(hb); err != nil {
 			return nil, diagnostic.Wrap("%@", err, path.Base(name))
 		}

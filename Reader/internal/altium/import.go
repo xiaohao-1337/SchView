@@ -71,13 +71,16 @@ func parseProject(b []byte) (project, error) {
 	}
 	return p, nil
 }
-func resolve(dir, ref, root string) (string, error) {
+func resolve(dir, ref, root string, uniqueBasename bool) (string, error) {
 	paths := []string{filepath.Join(dir, ref)}
 	if filepath.IsAbs(ref) {
 		paths = []string{ref}
 	}
 	if root != "" {
-		paths = append(paths, filepath.Join(root, ref), filepath.Join(root, filepath.Base(ref)))
+		paths = append(paths, filepath.Join(root, ref))
+		if uniqueBasename {
+			paths = append(paths, filepath.Join(root, filepath.Base(ref)))
+		}
 	}
 	for _, candidate := range paths {
 		p, err := inputfile.MatchCase(candidate)
@@ -121,6 +124,10 @@ func Read(file, root string) (*schematic.Document, error) {
 		folder = filepath.Base(filepath.Dir(file))
 	}
 	sheets := make([][]record, len(p.sheets))
+	basenameCount := make(map[string]int)
+	for _, ref := range p.sheets {
+		basenameCount[strings.ToLower(filepath.Base(ref))]++
+	}
 	hasPorts, hasEntries, incomplete := false, false, false
 	for i, ref := range p.sheets {
 		name := strings.TrimSuffix(filepath.Base(ref), filepath.Ext(ref))
@@ -128,10 +135,15 @@ func Read(file, root string) (*schematic.Document, error) {
 		d.Pages = append(d.Pages, page)
 		data := top
 		if isProject {
-			path, e := resolve(filepath.Dir(file), ref, root)
+			unique := basenameCount[strings.ToLower(filepath.Base(ref))] == 1
+			path, e := resolve(filepath.Dir(file), ref, root, unique)
 			if os.IsNotExist(e) {
 				page.Source = ref
-				page.Warn(diagnostic.New("Sheet %@ is missing. Choose its folder to locate it.", ref))
+				if !unique && root != "" {
+					page.Warn(diagnostic.New("Multiple sheets share this filename. Locate %@ by its project-relative path.", ref))
+				} else {
+					page.Warn(diagnostic.New("Sheet %@ is missing. Choose its folder to locate it.", ref))
+				}
 				incomplete = true
 				continue
 			}

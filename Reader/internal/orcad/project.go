@@ -148,6 +148,7 @@ func (c *pageContext) draw(d *dsn, sc *scope, ports map[string]bool) {
 	ends := map[point][]int{}
 	for _, w := range c.pg.wires {
 		if w.bus {
+			c.byWire[w.id] = 0 // A bus is not a scalar contact.
 			it := c.add("bus", w.a, w.b)
 			for _, id := range c.pg.groups[w.net] {
 				it.Members = append(it.Members, c.local(id))
@@ -210,7 +211,6 @@ func (c *pageContext) draw(d *dsn, sc *scope, ports map[string]bool) {
 		c.part(d, part, sc)
 	}
 	for _, sym := range c.pg.symbols {
-		// Before joining by name, associate the marker with confirmed contact points.
 		domain := "connector:" + c.Path + "|" + c.Folder
 		if sym.kind == symPort || sym.kind == symGlobal && ports[strings.ToUpper(sym.name)] {
 			domain = "port:" + c.Path
@@ -222,19 +222,15 @@ func (c *pageContext) draw(d *dsn, sc *scope, ports map[string]bool) {
 			priority = -1
 		}
 		n := named(domain, sym.name, priority)
-		for p, ns := range ends {
-			if sym.covers(p) {
-				for _, wire := range ns {
-					c.g.Join(n, wire)
-				}
+		cs := d.cache.symbol(sym.symbol, sym.source)
+		if wire, ok := c.byWire[sym.wireID]; sym.wireID != 0 && ok {
+			c.g.Join(n, wire)
+		} else if cs != nil {
+			for _, pin := range cs.pins {
+				hot := orient(pin.hot, sym.lo, sym.orient, cs.draw.width(), cs.draw.height())
+				c.g.Join(n, c.touch(hot, 0, 0))
 			}
 		}
-		for p, pin := range c.pins {
-			if sym.covers(p) {
-				c.g.Join(n, pin)
-			}
-		}
-		cs := d.cache.symbols[sym.symbol]
 		if cs != nil {
 			c.art(cs.draw, sym.lo, sym.orient, d.lib)
 		}
@@ -251,7 +247,7 @@ func (c *pageContext) draw(d *dsn, sc *scope, ports map[string]bool) {
 		it.Net = n
 	}
 	for _, t := range c.pg.titles {
-		if cs := d.cache.symbols[t.symbol]; cs != nil {
+		if cs := d.cache.symbol(t.symbol, t.source); cs != nil {
 			c.art(cs.draw, point{c.pg.size.x - cs.draw.width() - t.at.x, c.pg.size.y - cs.draw.height() - t.at.y}, 0, d.lib)
 		}
 	}
@@ -266,11 +262,14 @@ func (c *pageContext) block(bl block, path, ref string) {
 	hi := point{bl.at.x + bl.iface.width(), bl.at.y + bl.iface.height()}
 	c.add("rect", bl.at, hi)
 	c.label(ref, point{bl.at.x, bl.at.y - 2}, 8, 0)
-	for j, p := range bl.pins {
-		if j >= len(bl.pinNames) || p.index < 0 {
+	for _, p := range bl.pins {
+		if p.index <= 0 {
 			continue
 		}
-		name := bl.pinNames[j]
+		name, ok := bl.pinNames[int(p.index)-1]
+		if !ok {
+			continue
+		}
 		n := c.g.name("port:"+path, name)
 		c.g.Join(n, c.touch(p.at, p.wireID, p.net))
 		it := c.label(name, p.at, 6, 0)
@@ -370,7 +369,7 @@ func (c *pageContext) part(d *dsn, p placedPart, sc *scope) {
 		it.Number = numbers[slot]
 		it.Text = sp.name
 		seen[it.Number] = true
-		if pin.index < 0 && pin.net == 0 {
+		if pin.index < 0 && pin.net == 0 && (pin.wireID == 0 || c.byWire[pin.wireID] == 0) {
 			it.Status = "NC"
 		} else {
 			n := c.touch(pin.at, pin.wireID, pin.net)
@@ -398,7 +397,12 @@ func (c *pageContext) part(d *dsn, p placedPart, sc *scope) {
 				turns = 1
 			}
 			if lp.showNumbers {
-				mid := point{(pin.at.x + leg.x) / 2, (pin.at.y+leg.y)/2 - 1}
+				mid := point{(pin.at.x + leg.x) / 2, (pin.at.y + leg.y) / 2}
+				if turns == 0 {
+					mid.y--
+				} else {
+					mid.x--
+				}
 				l := c.label(numbers[slot], mid, 5, turns)
 				l.Kind = "pinText"
 				l.Align = "center"
@@ -428,7 +432,11 @@ func (c *pageContext) part(d *dsn, p placedPart, sc *scope) {
 	for _, group := range strings.Split(props["PACK_SHORT"], ")") {
 		var first int
 		for _, name := range strings.Split(strings.TrimLeft(strings.TrimSpace(group), "("), ",") {
-			for _, n := range pinNames[strings.TrimSpace(name)] {
+			name = strings.TrimSpace(name)
+			if name == "" {
+				continue
+			}
+			for _, n := range pinNames[name] {
 				if first == 0 {
 					first = n
 				} else {

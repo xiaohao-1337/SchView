@@ -15,7 +15,7 @@ struct SheetLabel {
 
   init?(_ drawing: DrawingItem, item: Int) {
     guard drawing.isLabel,
-      let text = drawing.text, let origin = drawing.vertices.first, !text.isEmpty
+      let text = drawing.text, let origin = drawing.points.first, !text.isEmpty
     else { return nil }
     self.item = item
     kind = drawing.kind
@@ -142,7 +142,7 @@ enum SheetLabelLayout {
     for it in page.items where !it.isHidden {
       switch it.kind {
       case "wire", "bus", "pin", "line", "polygon":
-        let pts = it.vertices
+        let pts = it.points
         let electrical = ["wire", "bus", "pin"].contains(it.kind)
         let clearance: CGFloat = it.kind == "bus" ? 1.5 : 0.9
         for (a, b) in zip(pts, pts.dropFirst()) {
@@ -169,7 +169,7 @@ enum SheetLabelLayout {
           path.appendOval(in: it.bounds)
           if it.filled == true { add(Obstacle(it.bounds, weight: 12)) }
         } else {
-          let pts = it.vertices
+          let pts = it.points
           guard pts.count >= 4, (pts.count - 1) % 3 == 0 else { continue }
           path.move(to: pts[0])
           for i in stride(from: 1, to: pts.count, by: 3) {
@@ -218,8 +218,10 @@ enum SheetLabelLayout {
       default: maxY = h * 1.1
       }
       let reach = max(maxX, maxY) + 1
-      let local = grid.candidates(in: label.bounds.insetBy(dx: -reach, dy: -reach))
-        .filter { $0 != labelStart + i }
+      let searchArea = label.bounds.insetBy(dx: -reach, dy: -reach)
+      let local = grid.candidates(in: searchArea).filter {
+        $0 != labelStart + i && obstacles[$0].bounds.intersects(searchArea)
+      }
       func score(_ box: CGRect, movement: CGFloat) -> (crossings: Int, cost: CGFloat) {
         var crossings = 0
         var cost = movement

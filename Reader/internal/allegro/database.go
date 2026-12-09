@@ -1,6 +1,6 @@
 // Record framing adapted from TRACE Boardviewer, src/lib/formats/allegro.ts,
 // commit 4082c45bf2ab58f6ff3edbcfc1272bcf189c2be7 (MIT).
-// Copyright (c) 2026 TRACE Boardviewer contributors. See ThirdParty/TRACE-LICENSE.
+// Copyright (c) 2026 TRACE Boardviewer contributors. See README.md and ThirdParty/TRACE-LICENSE.
 // SchView changes: bounded Go decoder for 16.6 and 17.x and a layer-aware geometry pass.
 package allegro
 
@@ -39,12 +39,12 @@ var v172 = placementLayout{
 
 type database struct {
 	placementLayout
-	version  int
-	divisor  float64
-	strings  map[int]string
-	records  map[int]block
-	order    []block
-	layerMap []int
+	version      int
+	countsPerMil float64
+	strings      map[int]string
+	records      map[int]block
+	order        []block
+	layerMap     []int
 }
 
 func align4(n int) int { return (n + 3) &^ 3 }
@@ -57,13 +57,16 @@ func decode(data block) (*database, error) {
 	if version == 0 {
 		return nil, diagnostic.New("Unsupported Allegro database layout %@.", fmt.Sprintf("0x%08x", data.u32(0)))
 	}
-	db := &database{version: version, divisor: float64(data.u32(0x26c)), strings: map[int]string{}, records: map[int]block{}}
+	// BOARD_UNITS values follow KiCad's public Allegro format definitions.
+	milsPerUnit := [...]float64{1: 1, 2: 1000, 3: 1000 / 25.4, 4: 10000 / 25.4, 5: 1 / 25.4}
+	unit, divisor := int(data[0x180]), data.u32(0x26c)
+	if unit == 0 || unit >= len(milsPerUnit) || divisor == 0 {
+		return nil, diagnostic.New("Invalid PCB coordinates.")
+	}
+	db := &database{version: version, countsPerMil: float64(divisor) / milsPerUnit[unit], strings: map[int]string{}, records: map[int]block{}}
 	db.placementLayout = v172
 	if version == 166 {
 		db.placementLayout = v166
-	}
-	if db.divisor < 1 {
-		return nil, diagnostic.New("Invalid PCB coordinates.")
 	}
 
 	for i := 0; i < 28; i++ {

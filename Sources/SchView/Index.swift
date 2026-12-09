@@ -9,6 +9,16 @@ private func fingerprint(_ data: Data) -> String {
 private func digest(_ path: String) throws -> String {
   try fingerprint(Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe))
 }
+private func matchesFileTarget(_ path: String, _ expected: String) -> Bool {
+  guard let target = realpath(path, nil) else { return false }
+  defer { free(target) }
+  let actual = String(cString: target)
+  if actual == expected { return true }
+  // Darwin realpath restores on-disk casing even for a mixed-case Capture reference.
+  guard actual.caseInsensitiveCompare(expected) == .orderedSame else { return false }
+  let volume = try? URL(fileURLWithPath: actual).resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey])
+  return volume?.volumeSupportsCaseSensitiveNames == false
+}
 
 final class Index {
   private static let schematicField = 0
@@ -55,9 +65,10 @@ final class Index {
     try fm.createDirectory(at: dir, withIntermediateDirectories: true)
     let version = try digest(bin.path)
     let key = fingerprint(
-      Data(["index-6", version, path, root?.path ?? ""].joined(separator: "\u{0}").utf8))
+      Data(["index-7", version, path, root?.path ?? ""].joined(separator: "\u{0}").utf8))
     let target = dir.appendingPathComponent(key + ".sqlite")
     if root == nil, let hit = readCached(target),
+      (hit.model.fileTargets ?? [:]).allSatisfy({ matchesFileTarget($0.key, $0.value) }),
       hit.model.files.allSatisfy({ (try? digest($0.key)) == $0.value })
     {
       return hit
@@ -95,17 +106,17 @@ final class Index {
     }
     let temp = dir.appendingPathComponent(UUID().uuidString + ".sqlite")
     defer { try? fm.removeItem(at: temp) }
-    let complete = model.pages.allSatisfy { $0.width > 0 }
+    // A missing or relocated branch must be retried on reopen, including when the file appears later.
+    let cacheable = root == nil && model.pages.allSatisfy { $0.width > 0 }
     var handle: OpaquePointer?
-    guard sqlite3_open(complete ? temp.path : ":memory:", &handle) == SQLITE_OK, let db = handle
+    guard sqlite3_open(cacheable ? temp.path : ":memory:", &handle) == SQLITE_OK, let db = handle
     else {
       sqlite3_close(handle)
       throw SchError(L10n.text("Unable to create the SQLite index."))
     }
     let index = Index(db, model, cached: false)
     try index.build(data)
-    // A missing branch must be retried on every reopen, including when the file appears later.
-    if complete {
+    if cacheable {
       try index.check(sqlite3_close(db))
       index.db = nil
       guard rename(temp.path, target.path) == 0 else {

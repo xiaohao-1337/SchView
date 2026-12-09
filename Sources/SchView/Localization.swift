@@ -99,7 +99,8 @@ enum AppLanguage: String, CaseIterable {
     config.createsNewApplicationInstance = true
     if let file = work.source {
       config.arguments =
-        ["--reopen-schematic", file.path] + (work.sourceRoot.map { [$0.path] } ?? [])
+        ["--reopen-schematic", file.path]
+        + (work.sourceRoot.map { ["--reopen-root", $0.path] } ?? [])
     }
     NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config) { app, _ in
       Task { @MainActor in

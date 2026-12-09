@@ -1,8 +1,9 @@
-// Adapted for SchView from Agni v0.15.14. See ThirdParty/Agni-NOTICE.
+// Adapted for SchView from Agni v0.15.14 (Apache-2.0). See README.md and ThirdParty/Agni-NOTICE.
 package orcad
 
 import (
 	"sort"
+	"strings"
 
 	"schview/internal/diagnostic"
 )
@@ -46,11 +47,24 @@ type pkg struct {
 	devices   []pkgDevice
 }
 
-// cache keeps the first revision of each named symbol, part or package.
+// Page symbols with the same name can have different hot points in different libraries.
 type cache struct {
-	parts    map[string]*libPart // by cache name, such as "RESISTOR.Normal"
-	packages map[string]*pkg     // by package name, such as "RESISTOR"
-	symbols  map[string]*symbol  // by cache name, such as "GND" or "PORTRIGHT-R"
+	parts    map[string]*libPart           // by cache name, such as "RESISTOR.Normal"
+	packages map[string]*pkg               // by package name, such as "RESISTOR"
+	symbols  map[string]map[string]*symbol // cache name, then source library
+}
+
+func (c *cache) symbol(name, source string) *symbol {
+	variants := c.symbols[name]
+	if s := variants[strings.ToUpper(source)]; s != nil {
+		return s
+	}
+	if len(variants) == 1 {
+		for _, s := range variants {
+			return s
+		}
+	}
+	return nil
 }
 
 const (
@@ -60,7 +74,7 @@ const (
 )
 
 func parseCache(b []byte, lib *library) (*cache, error) {
-	out := &cache{parts: map[string]*libPart{}, packages: map[string]*pkg{}, symbols: map[string]*symbol{}}
+	out := &cache{parts: map[string]*libPart{}, packages: map[string]*pkg{}, symbols: map[string]map[string]*symbol{}}
 	c := &cursor{b: b}
 	if c.u16() != 0 {
 		return nil, diagnostic.New("the Cache stream has no leading marker")
@@ -69,7 +83,7 @@ func parseCache(b []byte, lib *library) (*cache, error) {
 		for groups := int(c.u16()); groups > 0 && c.err == nil; groups-- {
 			name := c.lzt()
 			for variants := int(c.u16()); variants > 0 && c.err == nil; variants-- {
-				c.lzt()   // source library
+				source := strings.ToUpper(c.lzt())
 				c.skip(8) // created, modified
 				c.skip(2) // entry type, pad
 				f := c.frame()
@@ -88,9 +102,12 @@ func parseCache(b []byte, lib *library) (*cache, error) {
 						out.parts[name] = lp
 					}
 				case sec == sectionSymbols:
-					if _, seen := out.symbols[name]; !seen {
+					if out.symbols[name] == nil {
+						out.symbols[name] = map[string]*symbol{}
+					}
+					if _, seen := out.symbols[name][source]; !seen {
 						pins, stop := symbolPins(b, f)
-						out.symbols[name] = &symbol{pins: pins, draw: readDrawing(b, f, stop)}
+						out.symbols[name][source] = &symbol{pins: pins, draw: readDrawing(b, f, stop)}
 					}
 				case sec == sectionPackages && f.typ == typePackage:
 					if _, seen := out.packages[name]; !seen {

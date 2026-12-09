@@ -1,4 +1,4 @@
-// Adapted for SchView from Agni v0.15.14. See ThirdParty/Agni-NOTICE.
+// Adapted for SchView from Agni v0.15.14 (Apache-2.0). See README.md and ThirdParty/Agni-NOTICE.
 package orcad
 
 import "schview/internal/diagnostic"
@@ -28,11 +28,12 @@ type alias struct {
 // titleBlock is a placed title block (type 65): its symbol, where it sits, and its fields.
 type titleBlock struct {
 	symbol string
+	source string
 	at     point
 	props  map[string]string
 }
 
-// placedPin uses a one-based symbol slot. A negative slot marks NC. A zero net means no stored page-net ID.
+// The slot magnitude is one-based. A negative slot can still have an explicit connection.
 type placedPin struct {
 	wireID uint32
 	index  int16
@@ -64,8 +65,8 @@ type placedPart struct {
 	unit     int    // the device within the package
 }
 
-// block is a hierarchical block on a page (type 12). Its pins sit at absolute positions, in the
-// order of its interface's pin names.
+// block is a hierarchical block on a page (type 12). Its pins sit at absolute positions and index
+// the inline interface's pin slots.
 type block struct {
 	db       uint32
 	at       point   // the block rectangle's corner
@@ -73,7 +74,7 @@ type block struct {
 	ref      string
 	file     string // the block's design, relative to this page's design
 	folder   string // the schematic folder within that design
-	pinNames []string
+	pinNames map[int]string
 	pins     []placedPin
 }
 
@@ -86,22 +87,15 @@ const (
 	symOffPage                   // an off-page connector: joins its name within the schematic
 )
 
-// pageSymbol matches wire endpoints inside its page-space box, excluding the four corners.
+// lo anchors the placed drawing; the box may also enclose the displayed name.
 type pageSymbol struct {
 	kind   symbolKind
 	name   string
 	lo, hi point
 	symbol string // its cached symbol, such as "GND" or "PORTRIGHT-R"
-	at     point  // its anchor; the symbol is placed from lo, the box's corner, not from here
+	source string
+	wireID uint32
 	orient byte
-}
-
-func (s pageSymbol) covers(p point) bool {
-	if p.x < s.lo.x || p.x > s.hi.x || p.y < s.lo.y || p.y > s.hi.y {
-		return false
-	}
-	corner := (p.x == s.lo.x || p.x == s.hi.x) && (p.y == s.lo.y || p.y == s.hi.y)
-	return !corner
 }
 
 type graphic struct {
@@ -142,7 +136,7 @@ func parsePage(b []byte, lib *library) (*page, error) {
 		}
 		tb := titleBlock{props: lib.props(tf.props)}
 		c.u32()
-		c.u32() // source library
+		tb.source = lib.str(c.u32())
 		tb.symbol = c.lzt()
 		c.u32() // db id
 		y, x := c.i16(), c.i16()
@@ -220,26 +214,26 @@ func parsePage(b []byte, lib *library) (*page, error) {
 			c.p = pf.end()
 		}
 	}
-	for _, list := range []struct {
-		kind    symbolKind
-		trailer int
-	}{{symPort, 0}, {symGlobal, 5}, {symOffPage, 5}} {
+	for _, kind := range []symbolKind{symPort, symGlobal, symOffPage} {
 		for n := int(c.u16()); n > 0 && c.err == nil; n-- {
 			sf := c.frame()
-			sym := pageSymbol{kind: list.kind, name: lib.str(c.u32())}
-			c.u32() // source library
+			sym := pageSymbol{kind: kind, name: lib.str(c.u32())}
+			sym.source = lib.str(c.u32())
 			sym.symbol = c.lzt()
-			c.u32() // db id
-			ay, ax := c.i16(), c.i16()
-			sym.at = point{int32(ax), int32(ay)}
+			c.u32()   // db id
+			c.skip(4) // instance position
 			y2, x2, x1, y1 := c.i16(), c.i16(), c.i16(), c.i16()
 			sym.lo = point{int32(min(x1, x2)), int32(min(y1, y2))}
 			sym.hi = point{int32(max(x1, x2)), int32(max(y1, y2))}
 			c.u8() // colour
 			sym.orient = c.u8()
 			if c.err == nil {
+				c.p = sf.end()
+				if kind != symPort {
+					sym.wireID = c.u32()
+					c.skip(1)
+				}
 				pg.symbols = append(pg.symbols, sym)
-				c.p = sf.end() + list.trailer
 			}
 		}
 	}
@@ -299,16 +293,25 @@ func parsePage(b []byte, lib *library) (*page, error) {
 // pageSize reads a page's settings (156 bytes) and returns its width and height in Capture's
 // units of 10 mil. The settings store mils, or micrometres when the page is metric.
 func pageSize(c *cursor) point {
+	if !c.need(pageSettingsSize) {
+		return point{}
+	}
 	start := c.p
 	c.skip(24)
 	w, h := int64(c.u32()), int64(c.u32())
 	c.p = start + 124
 	metric := c.u32() != 0
 	c.p = start + pageSettingsSize
+	var size point
 	if metric {
-		return point{int32(w * 100 / 25400), int32(h * 100 / 25400)} // #nosec G115 -- a page's size
+		size = point{int32(w * 100 / 25400), int32(h * 100 / 25400)} // #nosec G115 -- a page's size
+	} else {
+		size = point{int32(w / 10), int32(h / 10)} // #nosec G115 -- a page's size
 	}
-	return point{int32(w / 10), int32(h / 10)} // #nosec G115 -- a page's size
+	if size.x <= 0 || size.y <= 0 {
+		c.fail("Invalid sheet dimensions.")
+	}
+	return size
 }
 
 func readPart(c *cursor, f frame, lib *library) placedPart {
@@ -379,8 +382,9 @@ func readBlock(c *cursor, f frame, lib *library) block {
 	if c.err == nil {
 		pins, stop := symbolPins(c.b, iface)
 		bl.iface = readDrawing(c.b, iface, stop)
+		bl.pinNames = make(map[int]string, len(pins))
 		for _, p := range pins {
-			bl.pinNames = append(bl.pinNames, p.name)
+			bl.pinNames[p.slot] = p.name
 		}
 	}
 	if len(f.stops) < 2 {
@@ -395,6 +399,8 @@ func readBlock(c *cursor, f frame, lib *library) block {
 	for n := int(c.u16()); n > 0 && c.err == nil; n-- {
 		pf := c.frame()
 		pin := placedPin{index: c.i16(), at: point{int32(c.i16()), int32(c.i16())}}
+		pin.wireID = c.u32()
+		pin.net = c.u32()
 		if c.err == nil {
 			bl.pins = append(bl.pins, pin)
 			c.p = pf.end()

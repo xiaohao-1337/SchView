@@ -1,6 +1,9 @@
 package altium
 
 import (
+	"os"
+	"path/filepath"
+	"strconv"
 	"testing"
 
 	"schview/internal/schematic"
@@ -20,6 +23,116 @@ func TestWireJunctions(t *testing.T) {
 		w.attach(&schematic.Sheet{}, n)
 		if (n.Root(a) == n.Root(b)) != dot || n.Root(a) != n.Root(branch) || n.Root(a) != n.Root(label) {
 			t.Fatal("crossing, T connection or mid-segment label", dot)
+		}
+	}
+}
+
+func TestPortConnections(t *testing.T) {
+	for _, tc := range []struct {
+		name, connectedEnd                                 string
+		vertical, originWire, endWire, wantOrigin, wantEnd bool
+	}{
+		{"origin only", "", false, true, false, true, false},
+		{"far end only", "", false, false, true, false, true},
+		{"vertical far end", "", true, false, true, false, true},
+		{"both wired", "", false, true, true, true, true},
+		{"stored origin", "1", true, true, true, true, false},
+		{"stored far end", "2", false, true, true, false, true},
+		{"stored both", "3", true, true, true, true, true},
+		{"stored neither", "0", false, true, true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			port := record{"RECORD": "18", "NAME": "TX", "LOCATION.X": "100", "LOCATION.Y": "100", "WIDTH": "50", "WIDTH_FRAC": "50000", "STYLE": "2", "CONNECTEDEND": tc.connectedEnd}
+			endX, endY := 150, 100
+			fractionAxis := "X1_FRAC"
+			if tc.vertical {
+				port["STYLE"] = "5"
+				endX, endY = 100, 150
+				fractionAxis = "Y1_FRAC"
+			}
+			wire := func(x, y int) record {
+				return record{"RECORD": "27", "LOCATIONCOUNT": "2", "X1": strconv.Itoa(x), "Y1": strconv.Itoa(y),
+					"X2": strconv.Itoa(x + 5), "Y2": strconv.Itoa(y + 5)}
+			}
+			rows := []record{{"RECORD": "31"}, port}
+			var expected []bool
+			if tc.originWire {
+				rows = append(rows, wire(100, 100))
+				expected = append(expected, tc.wantOrigin)
+			}
+			if tc.endWire {
+				w := wire(endX, endY)
+				w[fractionAxis] = "50000"
+				rows = append(rows, w)
+				expected = append(expected, tc.wantEnd)
+			}
+			s := &schematic.Sheet{Source: "sheet"}
+			n := newNetworks(project{scope: flat, portNames: true})
+			if err := projectSheet(s, rows, n); err != nil {
+				t.Fatal(err)
+			}
+			n.finish(&schematic.Document{Pages: []*schematic.Sheet{s}, Nets: map[int]string{}})
+			for i, want := range expected {
+				if (s.Items[0].Net == s.Items[i+1].Net) != want {
+					t.Errorf("wire %d: want connected=%v", i, want)
+				}
+			}
+		})
+	}
+}
+
+func TestHiddenPinScope(t *testing.T) {
+	for _, scope := range []int{flat, hierarchical, global, strictHierarchy} {
+		n := newNetworks(project{scope: scope})
+		var hidden, power []int
+		for _, source := range []string{"A", "B"} {
+			s := sheetBuilder{Sheet: &schematic.Sheet{Source: source}, nets: n}
+			s.pin(record{"PINCONGLOMERATE": "4", "HIDDENNETNAME": "VCC"}, &component{})
+			hidden = append(hidden, n.Root(s.Items[0].Net))
+			power = append(power, n.Root(n.identifier(source, "power", "VCC")))
+		}
+		if hidden[0] != n.Root(hidden[1]) || (n.Root(power[0]) == n.Root(power[1])) != (scope != strictHierarchy) ||
+			(n.Root(hidden[0]) == n.Root(power[0])) != (scope != strictHierarchy) {
+			t.Errorf("scope %d: hidden pins %v, visible power ports %v", scope, hidden, power)
+		}
+	}
+}
+
+func TestRelocateDuplicateBasenames(t *testing.T) {
+	dir, root := t.TempDir(), t.TempDir()
+	project := filepath.Join(dir, "board.PrjPcb")
+	manifest := "[Design]\n[Document1]\nDocumentPath=A/io.SchDoc\n[Document2]\nDocumentPath=B/IO.SchDoc\n"
+	if err := os.WriteFile(project, []byte(manifest), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "io.SchDoc"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := Read(project, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Pages) != 2 || len(doc.Files) != 1 {
+		t.Fatalf("expected two unresolved references, got %d pages and %d files", len(doc.Pages), len(doc.Files))
+	}
+	for _, page := range doc.Pages {
+		if page.Width != 0 || len(page.Warnings) == 0 {
+			t.Fatalf("missing sheet %s was silently resolved", page.Source)
+		}
+	}
+	if got, err := resolve(dir, "A/io.SchDoc", root, true); err != nil || got != filepath.Join(root, "io.SchDoc") {
+		t.Fatalf("unique basename fallback: got %s (%v)", got, err)
+	}
+	for _, ref := range []string{"A/io.SchDoc", "B/IO.SchDoc"} {
+		path := filepath.Join(root, ref)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := resolve(dir, ref, root, false); err != nil || got != path {
+			t.Fatalf("expected %s, got %s (%v)", path, got, err)
 		}
 	}
 }
@@ -50,5 +163,13 @@ func TestPropertiesAndManifest(t *testing.T) {
 	}
 	if _, err := readRecords([]byte("not a SchDoc")); err == nil {
 		t.Fatal("accepted an invalid file")
+	}
+	s := &schematic.Sheet{Source: "sheet"}
+	rows := []record{
+		{"RECORD": "31"},
+		{"RECORD": "27", "LOCATIONCOUNT": "6", "X2": "10", "Y3": "10", "Y4": "20"},
+	}
+	if err := projectSheet(s, rows, newNetworks(project{scope: flat})); err != nil || len(s.Items) != 5 {
+		t.Fatalf("sparse zero-coordinate wire rejected: err=%v items=%d", err, len(s.Items))
 	}
 }
