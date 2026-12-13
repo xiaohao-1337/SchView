@@ -12,6 +12,8 @@ import (
 	"schview/internal/inputfile"
 )
 
+const maxSheets = 10000
+
 type importer struct {
 	doc                   *Document
 	graph                 *graph
@@ -75,7 +77,7 @@ func (i *importer) open(matched string, collecting bool) (*dsn, error) {
 	}
 	d := i.loaded[real]
 	if d == nil {
-		b, err := os.ReadFile(real)
+		b, err := inputfile.Read(real)
 		if err != nil {
 			return nil, err
 		}
@@ -175,10 +177,10 @@ func (i *importer) resolve(parent designFolder, ref, original string, collecting
 // Collect candidate references before using any basename fallback to build the netlist.
 func (i *importer) collectReferences(s designFolder, seen map[designFolder]bool) error {
 	key := s.name + "\x00" + s.folder
-	if seen[s] || i.active[key] || len(i.active) > 64 {
+	if seen[s] || i.active[key] || len(i.active) > maxDepth {
 		return nil
 	}
-	if len(seen) > 10000 {
+	if len(seen) >= maxSheets {
 		return diagnostic.New("Too many sheet instances.")
 	}
 	seen[s], i.active[key] = true, true
@@ -199,7 +201,7 @@ func (i *importer) collectReferences(s designFolder, seen map[designFolder]bool)
 func (i *importer) walk(design designFolder, path string, sc *scope, depth int) error {
 	d, folder := design.dsn, design.folder
 	key := d.name + "\x00" + folder
-	if i.active[key] || depth > 64 {
+	if i.active[key] || depth > maxDepth {
 		return diagnostic.New("Subsheet hierarchy contains a cycle or is too deep.")
 	}
 	pages := d.folders[folder]
@@ -217,7 +219,7 @@ func (i *importer) walk(design designFolder, path string, sc *scope, depth int) 
 		}
 	}
 	for _, pg := range pages {
-		if len(i.doc.Pages) > 10000 {
+		if len(i.doc.Pages) >= maxSheets {
 			return diagnostic.New("Too many sheet instances.")
 		}
 		s := &Sheet{Name: pg.name, Folder: d.folderNames[folder], Path: path, Source: d.name, Width: float64(pg.size.x), Height: float64(pg.size.y), Items: []Item{}, Warnings: []*diagnostic.Message{}}
@@ -240,6 +242,9 @@ func (i *importer) walk(design designFolder, path string, sc *scope, depth int) 
 				err = i.walk(child, childPath, nested, depth+1)
 			}
 			if err != nil {
+				if len(i.doc.Pages) >= maxSheets {
+					return diagnostic.New("Too many sheet instances.")
+				}
 				msg := diagnostic.Wrap("%@", err, childPath)
 				s.Warn(msg)
 				i.doc.Pages = append(i.doc.Pages, &Sheet{Name: ref, Path: childPath, Folder: bl.folder, Source: bl.file, Warnings: []*diagnostic.Message{msg}, Items: []Item{}})

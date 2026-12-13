@@ -3,11 +3,9 @@ package orcad
 
 import "schview/internal/diagnostic"
 
-// point is a page position in Capture's units of 10 mil. A placed pin records its own absolute
-// position, so connectivity needs no symbol transform.
+// Page positions use 10 mil units. Placed pins already have absolute coordinates.
 type point struct{ x, y int32 }
 
-// wire is a wire on a page. net keys the page's net table. A bus wire is drawn and joins no net.
 type wire struct {
 	id   uint32 // the wire's own id; Capture numbers an unnamed net after the lowest on it
 	net  uint32
@@ -15,7 +13,6 @@ type wire struct {
 	bus  bool
 }
 
-// alias is a net name drawn on a wire (type 49).
 type alias struct {
 	net   uint32
 	bus   bool
@@ -25,12 +22,10 @@ type alias struct {
 	font  int
 }
 
-// titleBlock is a placed title block (type 65): its symbol, where it sits, and its fields.
 type titleBlock struct {
 	symbol string
 	source string
 	at     point
-	props  map[string]string
 }
 
 // The slot magnitude is one-based. A negative slot can still have an explicit connection.
@@ -49,8 +44,7 @@ type shown struct {
 	turns int
 }
 
-// placedPart is a part on a page (type 13). at is the corner its symbol's box is placed at, and
-// orient holds the quarter turns in bits 0 and 1 and a mirror in bit 2.
+// Orientation stores quarter turns in bits 0–1 and mirroring in bit 2.
 type placedPart struct {
 	at       point
 	orient   byte
@@ -65,8 +59,7 @@ type placedPart struct {
 	unit     int    // the device within the package
 }
 
-// block is a hierarchical block on a page (type 12). Its pins sit at absolute positions and index
-// the inline interface's pin slots.
+// Block pins index the inline interface's pin slots.
 type block struct {
 	db       uint32
 	at       point   // the block rectangle's corner
@@ -78,7 +71,6 @@ type block struct {
 	pins     []placedPin
 }
 
-// symbolKind says what a named page symbol joins.
 type symbolKind int
 
 const (
@@ -104,7 +96,6 @@ type graphic struct {
 	draw drawing
 }
 
-// page holds one type-10 schematic page.
 type page struct {
 	groups   map[uint32][]uint32
 	notes    []*diagnostic.Message
@@ -134,7 +125,7 @@ func parsePage(b []byte, lib *library) (*page, error) {
 		if c.err != nil {
 			break
 		}
-		tb := titleBlock{props: lib.props(tf.props)}
+		var tb titleBlock
 		c.u32()
 		tb.source = lib.str(c.u32())
 		tb.symbol = c.lzt()
@@ -290,8 +281,7 @@ func parsePage(b []byte, lib *library) (*page, error) {
 	return pg, nil
 }
 
-// pageSize reads a page's settings (156 bytes) and returns its width and height in Capture's
-// units of 10 mil. The settings store mils, or micrometres when the page is metric.
+// Settings store mils or micrometres. Page coordinates use 10 mil units.
 func pageSize(c *cursor) point {
 	if !c.need(pageSettingsSize) {
 		return point{}
@@ -332,22 +322,12 @@ func readPart(c *cursor, f frame, lib *library) placedPart {
 	p.ref = c.lzt()
 	p.value = lib.str(c.u32())
 	c.skip(10)
-	for n := int(c.u16()); n > 0 && c.err == nil; n-- {
-		pf := c.frame()
-		pin := placedPin{index: c.i16(), at: point{int32(c.i16()), int32(c.i16())}}
-		pin.wireID = c.u32() // a wire the pin touches
-		pin.net = c.u32()
-		if c.err == nil {
-			p.pins = append(p.pins, pin)
-			c.p = pf.end()
-		}
-	}
+	p.pins = readPlacedPins(c)
 	p.pkg = c.lzt()
 	p.unit = int(c.u16())
 	return p
 }
 
-// readShown reads one displayed property (type 39) and leaves the cursor past it.
 func readShown(c *cursor, lib *library) (shown, bool) {
 	f := c.frame()
 	if c.err != nil {
@@ -396,15 +376,21 @@ func readBlock(c *cursor, f frame, lib *library) block {
 	bl.folder = lib.str(c.u32())
 	bl.file = lib.str(c.u32())
 	c.skip(6)
+	bl.pins = readPlacedPins(c)
+	return bl
+}
+
+func readPlacedPins(c *cursor) []placedPin {
+	var pins []placedPin
 	for n := int(c.u16()); n > 0 && c.err == nil; n-- {
 		pf := c.frame()
 		pin := placedPin{index: c.i16(), at: point{int32(c.i16()), int32(c.i16())}}
-		pin.wireID = c.u32()
+		pin.wireID = c.u32() // a wire the pin touches
 		pin.net = c.u32()
 		if c.err == nil {
-			bl.pins = append(bl.pins, pin)
+			pins = append(pins, pin)
 			c.p = pf.end()
 		}
 	}
-	return bl
+	return pins
 }

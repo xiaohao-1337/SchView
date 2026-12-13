@@ -1,9 +1,31 @@
 import AppKit
 
 struct DrawingItem: Decodable {
+  private enum CodingKeys: String, CodingKey {
+    case image = "Image"
+    case kind = "Kind"
+    case points = "Points"
+    case text = "Text"
+    case ref = "Ref"
+    case number = "Number"
+    case net = "Net"
+    case members = "Members"
+    case status = "Status"
+    case turns = "Turns"
+    case height = "Height"
+    case align = "Align"
+    case filled = "Filled"
+    case fillColor = "FillColor"
+    case layer = "Layer"
+    case strokeWidth = "StrokeWidth"
+    case angle = "Angle"
+    case hole = "Hole"
+    case mirrored = "Mirrored"
+  }
+
   var image: Data?
   var kind: String
-  var points: [CGPoint]
+  var points: DrawingPoints
   var text: String?
   var ref: String?
   var number: String?
@@ -64,6 +86,12 @@ struct DrawingItem: Decodable {
 }
 
 struct BoardLayer: Decodable, Identifiable {
+  private enum CodingKeys: String, CodingKey {
+    case id
+    case name = "Name"
+    case initiallyHidden = "InitiallyHidden"
+  }
+
   let id: Int
   let name: String
   var initiallyHidden: Bool?
@@ -97,9 +125,21 @@ enum BoardSearchType: Int, CaseIterable {
 }
 
 struct Sheet: Decodable {
+  private enum CodingKeys: String, CodingKey {
+    case name = "Name"
+    case folder = "Folder"
+    case path = "Path"
+    case source = "Source"
+    case width = "Width"
+    case height = "Height"
+    case warnings = "Warnings"
+    case layers = "Layers"
+    case boardOrigin = "BoardOrigin"
+  }
+
   var name, folder, path, source: String
   var width, height: Double
-  var items: [DrawingItem]
+  var items = DrawingItems.empty
   var warnings: [ReaderMessage]
   var layers: [BoardLayer]?
   var boardOrigin: [Double]?
@@ -108,6 +148,15 @@ struct Sheet: Decodable {
   }
 }
 struct Schematic: Decodable {
+  private enum CodingKeys: String, CodingKey {
+    case format = "Format"
+    case parser = "Parser"
+    case pages = "Pages"
+    case nets = "Nets"
+    case files = "Files"
+    case fileTargets = "FileTargets"
+  }
+
   var format, parser: String
   var pages: [Sheet]
   var nets: [String: String]
@@ -117,23 +166,15 @@ struct Schematic: Decodable {
     if let name = nets[String(id)], !name.isEmpty { return name }
     return L10n.text("Unnamed #%@", String(id))
   }
-  static func decode(_ data: Data) throws -> Self {
-    let decoder = JSONDecoder()
-    var keys: [String: Key] = [:]
-    decoder.keyDecodingStrategy = .custom { path in
-      let s = path.last!.stringValue
-      if let key = keys[s] { return key }
-      let key = Key(stringValue: s.prefix(1).lowercased() + s.dropFirst())!
-      keys[s] = key
-      return key
+  func networks(named query: String, among matches: [Target]) -> Set<Int> {
+    let name = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !name.isEmpty else { return [] }
+    var ids = Set(nets.compactMap { id, value in value.lowercased() == name ? Int(id) : nil })
+    for target in matches {
+      let item = pages[target.page].items[target.item]
+      if item.kind == "alias", item.text?.lowercased() == name, let id = item.net { ids.insert(id) }
     }
-    return try decoder.decode(Self.self, from: data)
-  }
-  private struct Key: CodingKey {
-    let stringValue: String
-    var intValue: Int? { nil }
-    init?(stringValue: String) { self.stringValue = stringValue }
-    init?(intValue: Int) { return nil }
+    return ids
   }
 }
 struct Target: Hashable, Identifiable {

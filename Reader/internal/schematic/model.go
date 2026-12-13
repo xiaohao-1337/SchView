@@ -38,6 +38,7 @@ type Sheet struct {
 	Items                      []Item
 	Warnings                   []*diagnostic.Message
 	Layers                     []BoardLayer `json:",omitempty"`
+	warningKeys                map[string]struct{}
 }
 type Document struct {
 	Format, Parser string
@@ -52,10 +53,16 @@ func (s *Sheet) Add(kind string, pts ...XY) *Item {
 	return &s.Items[len(s.Items)-1]
 }
 func (s *Sheet) Warn(reason *diagnostic.Message) {
-	for _, w := range s.Warnings {
-		if w.Error() == reason.Error() {
-			return
+	if s.warningKeys == nil {
+		s.warningKeys = make(map[string]struct{})
+		for _, w := range s.Warnings {
+			s.warningKeys[w.Error()] = struct{}{}
 		}
 	}
+	key := reason.Error()
+	if _, exists := s.warningKeys[key]; exists {
+		return
+	}
+	s.warningKeys[key] = struct{}{}
 	s.Warnings = append(s.Warnings, reason)
 }

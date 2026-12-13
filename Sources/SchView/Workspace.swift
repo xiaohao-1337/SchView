@@ -1,5 +1,4 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
 @MainActor final class CanvasViewport: ObservableObject {
   @Published fileprivate(set) var value = Viewport()
@@ -19,8 +18,8 @@ import UniformTypeIdentifiers
   }
   @Published var query = "" { didSet { refreshSearch() } }
   @Published var boardSearchTypes: Set<BoardSearchType> = [.reference] { didSet { refreshSearch() } }
-  @Published var results: [Target] = []
-  @Published var candidates: [Int] = []
+  @Published private(set) var results: [Target] = []
+  @Published private(set) var candidates: [Int] = []
   @Published var preview: Int?
   @Published var activeNet: Int?
   @Published var busy = false
@@ -37,9 +36,17 @@ import UniformTypeIdentifiers
   @Published var source: URL?
   private(set) var sourceRoot: URL?
   @Published private(set) var showsWelcome = true
-  @Published private(set) var backStack: [Viewport] = []
-  @Published private(set) var forwardStack: [Viewport] = []
-  private var taskID = UUID()
+  struct Location: Equatable {
+    let view: Viewport
+    let net: Int?
+  }
+  private var location: Location { Location(view: view, net: activeNet) }
+  // Navigation publishes the new viewport and net. Keep the growing stacks out of @Published.
+  private(set) var backStack: [Location] = []
+  private(set) var forwardStack: [Location] = []
+  private var loadingFile: URL?
+  var requestedFile: URL? { loadingFile ?? source }
+  private var loading: Task<Index, Error>?
   private let cacheDirectory: URL?
   private let preferences: UserDefaults
   init(cacheDirectory: URL? = nil, preferences: UserDefaults = .standard) {
@@ -66,15 +73,6 @@ import UniformTypeIdentifiers
       ?? []
   }
 
-  func openPanel() {
-    let panel = NSOpenPanel()
-    panel.allowedContentTypes = ["dsn", "schdoc", "prjpcb", "brd"].compactMap {
-      UTType(filenameExtension: $0)
-    }
-    panel.message = L10n.text(
-      "Select a schematic, an Altium project, or an Allegro board (.brd).")
-    if panel.runModal() == .OK, let url = panel.url { open(url) }
-  }
   func resolveDirectory() {
     guard let source else { return }
     let panel = NSOpenPanel()
@@ -83,24 +81,41 @@ import UniformTypeIdentifiers
     panel.prompt = L10n.text("Load Subsheets")
     if panel.runModal() == .OK { open(source, root: panel.url) }
   }
-  func sample() {
-    if let url = Bundle.main.resourceURL?.appendingPathComponent("ClayR6/CLAYR6.DSN") { open(url) }
-  }
-  @discardableResult func open(_ url: URL, root: URL? = nil) -> Task<Void, Never> {
-    let token = UUID()
-    taskID = token
+  @discardableResult func open(_ url: URL, root: URL? = nil, keepIfCurrent: Bool = false) -> Task<Void, Never> {
+    let current = keepIfCurrent && source == url && sourceRoot == nil && root == nil ? index : nil
+    loading?.cancel()
+    loadingFile = url
     busy = true
     error = nil
+    let job = Task.detached(priority: .userInitiated) { [cacheDirectory] in
+      if let current, current.model.pages.allSatisfy({ $0.width > 0 }), current.sourcesMatch {
+        return current
+      }
+      let reader = DesignReader()
+      return try await withTaskCancellationHandler {
+        try Index.load(url, root: root, cacheAt: cacheDirectory, reader: reader)
+      } onCancel: {
+        reader.cancel()
+      }
+    }
+    loading = job
     return Task {
-      guard token == taskID else { return }
-      do {
-        let loaded = try await Task.detached(priority: .userInitiated) { [cacheDirectory] in
-          try Index.load(url, root: root, cacheAt: cacheDirectory)
-        }.value
-        guard token == taskID else { return }
-        install(loaded, source: url, root: root)
-      } catch {
-        guard token == taskID else { return }
+      let result = await withTaskCancellationHandler {
+        await job.result
+      } onCancel: {
+        job.cancel()
+      }
+      guard loading == job else { return }
+      defer {
+        loading = nil
+        loadingFile = nil
+        busy = false
+      }
+      guard !Task.isCancelled, !job.isCancelled else { return }
+      switch result {
+      case .success(let loaded):
+        if loaded !== index { install(loaded, source: url, root: root) }
+      case .failure(let error):
         if let known = error as? SchError {
           self.error = known.errorDescription
         } else {
@@ -111,7 +126,6 @@ import UniformTypeIdentifiers
             : L10n.text("Unable to open the file (error %@).", String(cocoa.code))
         }
       }
-      busy = false
     }
   }
   func install(_ loaded: Index, source: URL, root: URL? = nil) {
@@ -128,7 +142,9 @@ import UniformTypeIdentifiers
     fit()
   }
   func closeFile() {
-    taskID = UUID()
+    loading?.cancel()
+    loading = nil
+    loadingFile = nil
     busy = false
     showsWelcome = false
     clearDocumentState()
@@ -187,11 +203,12 @@ import UniformTypeIdentifiers
     view = Viewport(page: view.page, selected: view.selected,
                     center: CGPoint(x: p.width / 2, y: p.height / 2), zoom: 1)
   }
-  private func navigate(to destination: Viewport) {
-    if view != destination {
-      if backStack.last != view { backStack.append(view) }
-      forwardStack = []
+  private func navigate(to destination: Viewport, net: Int?) {
+    if view != destination || activeNet != net {
+      if backStack.last != location { backStack.append(location) }
+      if !forwardStack.isEmpty { forwardStack = [] }
       view = destination
+      activeNet = net
     }
     if !candidates.isEmpty { candidates = [] }
     if preview != nil { preview = nil }
@@ -199,9 +216,27 @@ import UniformTypeIdentifiers
   func showPage(_ id: Int) {
     guard view.page != id, let pages = index?.model.pages, pages.indices.contains(id) else { return }
     let p = pages[id]
-    navigate(to: Viewport(page: id, center: CGPoint(x: p.width / 2, y: p.height / 2)))
+    navigate(to: Viewport(page: id, center: CGPoint(x: p.width / 2, y: p.height / 2)), net: activeNet)
   }
-  func jump(_ target: Target) {
+  @discardableResult func submitSearch() -> Bool {
+    if !isBoard, let index {
+      let nets = index.model.networks(named: query, among: results)
+      if nets.count > 1 { return false }
+      if let net = nets.first {
+        let matches = results.lazy.filter { index.model.pages[$0.page].items[$0.item].net == net }
+        if let target = matches.first(where: { $0.page == view.page }) ?? matches.first
+          ?? index.endpoints[net]?.first {
+          jump(target, tracking: net)
+        } else {
+          navigate(to: view, net: net)
+        }
+        return true
+      }
+    }
+    if results.count == 1, let target = results.first { jump(target) }
+    return false
+  }
+  func jump(_ target: Target, tracking net: Int? = nil) {
     guard let pages = index?.model.pages, pages.indices.contains(target.page) else { return }
     let p = pages[target.page]
     guard p.items.indices.contains(target.item) else { return }
@@ -216,9 +251,9 @@ import UniformTypeIdentifiers
     let size = max(box.width / max(1, p.width), box.height / max(1, p.height))
     let board = p.layers != nil
     let zoom = min(board ? 12 : 6, max(1.4, (board ? 0.24 : 0.5) / max(0.001, size)))
-    navigate(to: Viewport(page: target.page, selected: target.item, center: center, zoom: zoom))
+    navigate(to: Viewport(page: target.page, selected: target.item, center: center, zoom: zoom),
+             net: obj.kind == "pad" ? obj.net : net ?? (obj.net == activeNet ? activeNet : nil))
     revealBoardItem(obj)
-    if let n = activeNet, obj.net != n { activeNet = nil }
   }
   func boardItemVisible(_ item: DrawingItem) -> Bool {
     guard let layer = item.layer else { return false }
@@ -229,9 +264,10 @@ import UniformTypeIdentifiers
   }
   private func revealBoardItem(_ item: DrawingItem) {
     guard let layer = item.layer else { return }
-    if let ref = item.ref { hiddenComponents.remove(ref) }
-    hiddenLayers.remove(layer)
-    hiddenObjects.remove(BoardObject(item: item)?.rawValue ?? item.kind)
+    if let ref = item.ref, hiddenComponents.contains(ref) { hiddenComponents.remove(ref) }
+    if hiddenLayers.contains(layer) { hiddenLayers.remove(layer) }
+    let kind = BoardObject(item: item)?.rawValue ?? item.kind
+    if hiddenObjects.contains(kind) { hiddenObjects.remove(kind) }
   }
   func choose(_ i: Int) {
     guard let items = page?.items, items.indices.contains(i) else { return }
@@ -240,12 +276,25 @@ import UniformTypeIdentifiers
     candidates = []
     preview = nil
   }
+  func selectPad(_ id: Int?, among hits: [Int]) {
+    guard let page, page.layers != nil,
+      hits.allSatisfy({ page.items.indices.contains($0) && page.items[$0].kind == "pad" }),
+      id.map(hits.contains) ?? hits.isEmpty else { return }
+    var destination = view
+    destination.selected = id
+    navigate(to: destination, net: id.flatMap { page.items[$0].net })
+    if hits.count > 1 { candidates = hits }
+  }
   func clicked(_ ids: [Int]) {
-    preview = nil
-    candidates = []
+    if isBoard {
+      selectPad(ids.first, among: ids)
+      return
+    }
+    guard let page, ids.allSatisfy(page.items.indices.contains) else { return }
     if ids.count == 1 {
       choose(ids[0])
     } else {
+      preview = nil
       candidates = ids
       view.selected = nil
       activeNet = nil
@@ -254,19 +303,19 @@ import UniformTypeIdentifiers
   func connections(_ member: Int? = nil) { activeNet = member ?? selection?.net }
   func back() {
     guard let previous = backStack.popLast() else { return }
-    forwardStack.append(view)
+    forwardStack.append(location)
     restore(previous)
   }
   func forward() {
     guard let next = forwardStack.popLast() else { return }
-    backStack.append(view)
+    backStack.append(location)
     restore(next)
   }
-  private func restore(_ saved: Viewport) {
-    view = saved
+  private func restore(_ saved: Location) {
+    view = saved.view
+    activeNet = saved.net
     if let selection { revealBoardItem(selection) }
     preview = nil
     candidates = []
-    if selection?.net != activeNet { activeNet = nil }
   }
 }

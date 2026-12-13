@@ -18,7 +18,7 @@ const Version = "SchView-OrCAD/1.0-agni.0.15.14"
 func (s *pageContext) add(kind string, pts ...point) *Item {
 	out := make([]schematic.XY, len(pts))
 	for i, p := range pts {
-		out[i] = schematic.XY{float64(p.x), float64(p.y)}
+		out[i] = p.xy()
 	}
 	return s.Add(kind, out...)
 }

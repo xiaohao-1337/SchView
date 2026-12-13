@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"schview/internal/diagnostic"
+	"schview/internal/schematic"
 )
 
 type pageContext struct {
@@ -16,48 +17,11 @@ type pageContext struct {
 	ids    map[uint32]int
 	pins   map[point]int
 	byWire map[uint32]int
+	wires  schematic.WireIndex
 }
 
 func newPageContext(g *graph, s *Sheet, pg *page) *pageContext {
-	return &pageContext{s, pg, g, map[uint32]int{}, map[point]int{}, map[uint32]int{}}
-}
-func (c *pageContext) local(id uint32) int {
-	if n := c.ids[id]; n != 0 {
-		return n
-	}
-	n := c.g.New()
-	c.ids[id] = n
-	c.g.known[n] = true
-	return n
-}
-func onLine(p, a, b point) bool {
-	return (int64(p.x)-int64(a.x))*(int64(b.y)-int64(a.y)) == (int64(p.y)-int64(a.y))*(int64(b.x)-int64(a.x)) &&
-		p.x >= min(a.x, b.x) && p.x <= max(a.x, b.x) && p.y >= min(a.y, b.y) && p.y <= max(a.y, b.y)
-}
-
-// An explicit database wire/net takes precedence at a geometrically ambiguous crossing.
-func (c *pageContext) touch(p point, wireID, net uint32) int {
-	if n := c.byWire[wireID]; wireID != 0 && n != 0 {
-		return n
-	}
-	if net != 0 {
-		return c.local(net)
-	}
-	var found int
-	for _, w := range c.pg.wires {
-		if !w.bus && onLine(p, w.a, w.b) {
-			n := c.g.Root(c.local(w.net))
-			if found != 0 && found != n {
-				c.Warn(diagnostic.New("The pin at (%@, %@) has no unique net ID.", p.x, p.y))
-				return 0
-			}
-			found = n
-		}
-	}
-	if found != 0 {
-		return found
-	}
-	return c.pins[p]
+	return &pageContext{Sheet: s, pg: pg, g: g, ids: map[uint32]int{}, pins: map[point]int{}, byWire: map[uint32]int{}}
 }
 func orient(p, at point, rot byte, w, h int32) point {
 	x, y := p.x, p.y
@@ -79,8 +43,8 @@ func (c *pageContext) art(d drawing, at point, rot byte, lib *library) {
 		pts := append([]point(nil), pr.pts...)
 		if pr.kind == primArc && len(pts) == 4 {
 			a, b := pts[0], pts[1]
-			cx, cy := float64(a.x+b.x)/2, float64(a.y+b.y)/2
-			rx, ry := math.Abs(float64(a.x-b.x))/2, math.Abs(float64(a.y-b.y))/2
+			cx, cy := (float64(a.x)+float64(b.x))/2, (float64(a.y)+float64(b.y))/2
+			rx, ry := math.Abs(float64(a.x)-float64(b.x))/2, math.Abs(float64(a.y)-float64(b.y))/2
 			if rx == 0 || ry == 0 {
 				continue
 			}
@@ -89,7 +53,7 @@ func (c *pageContext) art(d drawing, at point, rot byte, lib *library) {
 			if end <= start {
 				end += 2 * math.Pi
 			}
-			pts = nil
+			pts = make([]point, 0, 33)
 			for j := 0; j <= 32; j++ {
 				a := start + (end-start)*float64(j)/32
 				pts = append(pts, point{int32(math.Round(cx + rx*math.Cos(a))), int32(math.Round(cy - ry*math.Sin(a)))})
@@ -145,60 +109,7 @@ func (c *pageContext) draw(d *dsn, sc *scope, ports map[string]bool) {
 			c.g.Join(c.local(id), named(scope, name, rank))
 		}
 	}
-	ends := map[point][]int{}
-	for _, w := range c.pg.wires {
-		if w.bus {
-			c.byWire[w.id] = 0 // A bus is not a scalar contact.
-			it := c.add("bus", w.a, w.b)
-			for _, id := range c.pg.groups[w.net] {
-				it.Members = append(it.Members, c.local(id))
-			}
-			if len(it.Members) == 0 {
-				it.Status = "missingBusMapping"
-				c.Warn(diagnostic.New("Bus member mapping is missing."))
-			}
-			continue
-		}
-		n := c.local(w.net)
-		// Generated names use the smallest wire id at the shallowest occurrence.
-		generated := fmt.Sprintf("N%05d", w.id)
-		if v := c.g.names[n]; len(v) == 0 || generatedNumber(generated) < generatedNumber(v[0]) {
-			c.g.names[n] = []string{generated}
-			c.g.rank[n] = rank + 1
-		}
-		c.byWire[w.id] = n
-		c.add("wire", w.a, w.b).Net = n
-		ends[w.a] = append(ends[w.a], n)
-		ends[w.b] = append(ends[w.b], n)
-	}
-	// Only wires on the same database net can form a junction.
-	var dots []point
-	for p, ns := range ends {
-		count := map[int]int{}
-		for _, n := range ns {
-			count[c.g.Root(n)]++
-		}
-		for _, w := range c.pg.wires {
-			if !w.bus && p != w.a && p != w.b && onLine(p, w.a, w.b) {
-				count[c.g.Root(c.local(w.net))] += 2
-			}
-		}
-		for _, v := range count {
-			if v >= 3 {
-				dots = append(dots, p)
-				break
-			}
-		}
-	}
-	sort.Slice(dots, func(i, j int) bool {
-		if dots[i].x != dots[j].x {
-			return dots[i].x < dots[j].x
-		}
-		return dots[i].y < dots[j].y
-	})
-	for _, p := range dots {
-		c.add("junction", p)
-	}
+	c.drawWires(rank)
 	for _, a := range c.pg.aliases {
 		it := c.label(a.text, a.at, d.lib.fontHeight(a.font), a.turns)
 		it.Kind = "alias"
@@ -336,7 +247,7 @@ func (c *pageContext) part(d *dsn, p placedPart, sc *scope) {
 		}
 	}
 	var numbers []string
-	if pkg := d.cache.packages[p.pkg]; pkg != nil && p.unit < len(pkg.devices) {
+	if pkg := d.cache.packages[p.pkg]; pkg != nil && p.unit >= 0 && p.unit < len(pkg.devices) {
 		numbers = pkg.devices[p.unit].pins
 	}
 	power, validPower := powerAssignments(props)

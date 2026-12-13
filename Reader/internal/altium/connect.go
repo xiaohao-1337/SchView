@@ -77,8 +77,11 @@ type contact struct {
 type site [2]int64
 
 func key(p xy) site { return site{int64(math.Round(p[0] * 1e5)), int64(math.Round(p[1] * 1e5))} }
+
+const contactTolerance = 0.000001
+
 func (s segment) contains(p xy) bool {
-	const eps = 0.000001
+	const eps = contactTolerance
 	if p[0] < min(s.a[0], s.b[0])-eps || p[0] > max(s.a[0], s.b[0])+eps || p[1] < min(s.a[1], s.b[1])-eps || p[1] > max(s.a[1], s.b[1])+eps {
 		return false
 	}
@@ -99,12 +102,18 @@ func (w *wiring) attach(page *schematic.Sheet, n *networks) {
 	for _, p := range w.dots {
 		w.ends = append(w.ends, contact{p, n.New()})
 	}
+	var index schematic.WireIndex
+	for i, s := range w.segments {
+		index.Add(i, s.a, s.b, contactTolerance)
+	}
 	for _, end := range w.ends {
-		for _, s := range w.segments {
+		index.Visit(end.p, func(i int) bool {
+			s := w.segments[i]
 			if s.contains(end.p) {
 				n.Join(end.net, s.net)
 			}
-		}
+			return true
+		})
 	}
 	joined := map[site]int{}
 	for _, c := range w.contacts {
@@ -114,16 +123,18 @@ func (w *wiring) attach(page *schematic.Sheet, n *networks) {
 		}
 		joined[k] = c.net
 		match, ambiguous := 0, false
-		for _, s := range w.segments {
+		index.Visit(c.p, func(i int) bool {
+			s := w.segments[i]
 			if s.contains(c.p) {
 				r := n.Root(s.net)
 				if match != 0 && match != r {
 					ambiguous = true
-					break
+					return false
 				}
 				match = r
 			}
-		}
+			return true
+		})
 		if ambiguous {
 			page.Warn(diagnostic.New("Multiple wires cross at (%@, %@).", c.p[0], c.p[1]))
 			continue

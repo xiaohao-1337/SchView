@@ -65,7 +65,7 @@ func Open(b []byte) (*File, error) {
 	}
 	per := c.sector / 4
 	next := binary.LittleEndian.Uint32(b[0x44:])
-	for n := 0; next != cfbEnd && next != cfbFree; n++ {
+	for next != cfbEnd && next != cfbFree {
 		if seenDIFAT[next] || len(fatSectors) > c.sectors() {
 			return nil, diagnostic.New("compound file DIFAT chain does not end")
 		}
@@ -84,6 +84,7 @@ func Open(b []byte) (*File, error) {
 	if len(fatSectors) > c.sectors() {
 		return nil, diagnostic.New("invalid FAT sector count")
 	}
+	c.fat = make([]uint32, 0, len(fatSectors)*per)
 	for _, s := range fatSectors {
 		sec, err := c.sectorBytes(s)
 		if err != nil {
@@ -98,6 +99,7 @@ func Open(b []byte) (*File, error) {
 	if err != nil {
 		return nil, diagnostic.Wrap("Compound file directory", err)
 	}
+	c.entries = make([]cfbEntry, 0, len(dir)/128)
 	for off := 0; off+128 <= len(dir); off += 128 {
 		e := dir[off : off+128]
 		n := int(binary.LittleEndian.Uint16(e[64:]))
@@ -142,6 +144,7 @@ func Open(b []byte) (*File, error) {
 	if err != nil {
 		return nil, diagnostic.Wrap("Compound file mini FAT", err)
 	}
+	c.minifat = make([]uint32, 0, len(mf)/4)
 	for i := 0; i+4 <= len(mf); i += 4 {
 		c.minifat = append(c.minifat, binary.LittleEndian.Uint32(mf[i:]))
 	}
@@ -167,49 +170,61 @@ func (c *File) sectorBytes(s uint32) ([]byte, error) {
 	return c.b[off : off+int64(c.sector)], nil
 }
 
-// chain concatenates the sectors of a FAT chain from start, cut to size when size is not negative.
+// A negative size reads an entire directory or allocation table.
 func (c *File) chain(start uint32, size int64) ([]byte, error) {
+	if size == 0 {
+		return nil, nil
+	}
 	var out []byte
 	for s, n := start, 0; s != cfbEnd && s != cfbFree; n++ {
-		if n > c.sectors() {
+		if n >= c.sectors() || size >= 0 && int64(len(out)) >= size {
 			return nil, diagnostic.New("sector chain does not end")
 		}
 		sec, err := c.sectorBytes(s)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, sec...)
 		if int(s) >= len(c.fat) {
 			return nil, diagnostic.New("sector %@ has no FAT entry", s)
 		}
+		if size >= 0 {
+			if out == nil {
+				out = make([]byte, 0, size)
+			}
+			sec = sec[:min(len(sec), int(size)-len(out))]
+		}
+		out = append(out, sec...)
 		s = c.fat[s]
 	}
-	if size >= 0 {
-		if int64(len(out)) < size {
-			return nil, diagnostic.New("stream is %@ bytes long and its chain holds %@", size, len(out))
-		}
-		out = out[:size]
+	if int64(len(out)) < size {
+		return nil, diagnostic.New("stream is %@ bytes long and its chain holds %@", size, len(out))
 	}
 	return out, nil
 }
 
 func (c *File) miniChain(start uint32, size int64) ([]byte, error) {
+	if size == 0 {
+		return nil, nil
+	}
+	if size > int64(len(c.ministream)) {
+		return nil, diagnostic.New("stream is %@ bytes long and its mini chain holds %@", size, len(c.ministream))
+	}
 	out := make([]byte, 0, size)
-	for s, n := start, 0; s != cfbEnd && s != cfbFree && int64(len(out)) < size; n++ {
-		if n > len(c.minifat) {
+	for s := start; s != cfbEnd && s != cfbFree; {
+		if int64(len(out)) >= size {
 			return nil, diagnostic.New("mini sector chain does not end")
 		}
-		off := int(s) * c.mini
-		if off+c.mini > len(c.ministream) || int(s) >= len(c.minifat) {
+		if int(s) >= len(c.ministream)/c.mini || int(s) >= len(c.minifat) {
 			return nil, diagnostic.New("mini sector %@ is outside the mini stream", s)
 		}
-		out = append(out, c.ministream[off:off+c.mini]...)
+		off := int(s) * c.mini
+		out = append(out, c.ministream[off:off+min(c.mini, int(size)-len(out))]...)
 		s = c.minifat[s]
 	}
 	if int64(len(out)) < size {
 		return nil, diagnostic.New("stream is %@ bytes long and its mini chain holds %@", size, len(out))
 	}
-	return out[:size], nil
+	return out, nil
 }
 
 // IsCompoundFile reports whether b starts with the compound-file signature.

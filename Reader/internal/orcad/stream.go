@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"schview/internal/diagnostic"
+	"schview/internal/inputfile"
 )
 
 // cursor bounds-checks reads and retains the first error.
@@ -25,7 +26,7 @@ func (c *cursor) need(n int) bool {
 	if c.err != nil {
 		return false
 	}
-	if n < 0 || c.p+n > len(c.b) {
+	if n < 0 || c.p < 0 || n > len(c.b)-c.p {
 		c.fail("record runs past the end of its stream")
 		return false
 	}
@@ -66,14 +67,13 @@ func (c *cursor) skip(n int) {
 	}
 }
 
-// lzt reads a u16 length, that many bytes and a NUL the length does not count. A non-zero
-// terminator means the record was framed wrongly, so it fails rather than reading on.
+// The u16 byte length excludes the required NUL terminator.
 func (c *cursor) lzt() string {
 	n := int(c.u16())
 	if !c.need(n + 1) {
 		return ""
 	}
-	s := decodeText(c.b[c.p : c.p+n])
+	s := inputfile.Decode(c.b[c.p : c.p+n])
 	c.p += n
 	if c.b[c.p] != 0 {
 		c.fail("string of %@ bytes has no terminator", n)
@@ -83,25 +83,18 @@ func (c *cursor) lzt() string {
 	return s
 }
 
-// Structure types the reader reads fields of. Every other type is skipped by its frame.
 const (
-	typeLibraryRef    = 9
-	typePage          = 10
-	typeBlock         = 12
-	typePart          = 13
-	typePinScalar     = 16
-	typeWireScalar    = 20
-	typeWireBus       = 21
-	typePort          = 23
-	typeLibraryPart   = 24
-	typeSymPinScalar  = 26
-	typeSymPinBus     = 27
-	typePackage       = 31
-	typeDevice        = 32
-	typeGlobal        = 37
-	typeOffPage       = 38
-	typeOccurrence    = 0x42
-	typeOccurrenceNet = 0x43
+	typePage         = 10
+	typeBlock        = 12
+	typePart         = 13
+	typeWireScalar   = 20
+	typeWireBus      = 21
+	typeLibraryPart  = 24
+	typeSymPinScalar = 26
+	typeSymPinBus    = 27
+	typePackage      = 31
+	typeDevice       = 32
+	typeOccurrence   = 0x42
 )
 
 // longPrefixes fixes the prefix count by type. Probing can mistake an inner prefix for a record boundary.
@@ -114,8 +107,7 @@ var longPrefixes = map[byte]int{
 
 var preamble = []byte{0xFF, 0xE4, 0x5C, 0x39}
 
-// frame is one structure's prefixes. stops[i] is where long prefix i says the structure ends from
-// its own offset, and stops[0] is the end of the whole structure.
+// Each prefix length is relative to its own offset. The first spans the full record.
 type frame struct {
 	typ   byte
 	props [][2]uint32 // string-table indices: name, value
@@ -125,7 +117,6 @@ type frame struct {
 
 func (f frame) end() int { return f.stops[0] }
 
-// frame reads the prefixes of the structure at the cursor and leaves the cursor at its body.
 func (c *cursor) frame() frame {
 	start := c.p
 	if !c.need(1) {
@@ -137,7 +128,7 @@ func (c *cursor) frame() frame {
 		c.fail("structure type %@ is not one the format defines", t)
 		return frame{}
 	}
-	f := frame{typ: t}
+	f := frame{typ: t, stops: make([]int, n)}
 	for i := 0; i < n; i++ {
 		if c.u8() != t {
 			c.fail("long prefix %@ of a type-%@ structure has another type", i, t)
@@ -148,7 +139,7 @@ func (c *cursor) frame() frame {
 			c.fail("long prefix %@ of a type-%@ structure has no zero pad", i, t)
 			return frame{}
 		}
-		f.stops = append(f.stops, start+9*i+9+l)
+		f.stops[i] = start + 9*i + 9 + l
 	}
 	if c.u8() != t {
 		c.fail("short prefix of a type-%@ structure has another type", t)
@@ -176,7 +167,6 @@ func (c *cursor) frame() frame {
 	return f
 }
 
-// skipFrame reads a structure's prefixes and moves past the whole structure.
 func (c *cursor) skipFrame() frame {
 	f := c.frame()
 	if c.err == nil {

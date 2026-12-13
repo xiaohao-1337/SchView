@@ -101,7 +101,7 @@ func Read(file, root string) (*schematic.Document, error) {
 	}
 	d := &schematic.Document{Format: "Altium SchDoc 5.0", Parser: "SchView-Altium/1", Files: map[string]string{}, Nets: map[int]string{}}
 	read := func(path string) ([]byte, error) {
-		b, e := os.ReadFile(path)
+		b, e := inputfile.Read(path)
 		if e == nil {
 			d.Files[path] = fmt.Sprintf("%x", sha256.Sum256(b))
 		}

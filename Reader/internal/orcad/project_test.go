@@ -3,6 +3,8 @@ package orcad
 import (
 	"reflect"
 	"testing"
+
+	"schview/internal/inputfile"
 )
 
 func TestScopedWiresAndBuses(t *testing.T) {
@@ -27,7 +29,7 @@ func TestScopedWiresAndBuses(t *testing.T) {
 	}
 }
 func TestPinGeometryAndCodePage(t *testing.T) {
-	if decodeText([]byte{0xb5, 0xf7, 0xca, 0xd4}) != "调试" {
+	if inputfile.Decode([]byte{0xb5, 0xf7, 0xca, 0xd4}) != "调试" {
 		t.Fatal("Windows Chinese label")
 	}
 	origin := point{100, 100}
@@ -177,5 +179,32 @@ func TestBlockPinSlotAndCrossingWire(t *testing.T) {
 	unusedNet := g.Root(g.name("port:/SUB", "UNUSED"))
 	if portNet != g.Root(ctx.local(2)) || portNet == g.Root(ctx.local(1)) || unusedNet == portNet || len(s.Warnings) != 0 {
 		t.Fatalf("block pin failed to match slot 2 or wireID 20: warnings=%v", s.Warnings)
+	}
+}
+
+func TestIndexedJunctions(t *testing.T) {
+	pg := &page{wires: []wire{
+		{id: 1, a: point{-1000000, -64}, b: point{1000000, -64}, net: 1},
+		{id: 2, a: point{-64, -64}, b: point{-64, 128}, net: 1},
+		{id: 3, a: point{64, -64}, b: point{64, 128}, net: 2},
+		{id: 4, a: point{128, -64}, b: point{128, 128}, net: 1, bus: true},
+	}}
+	s := &Sheet{}
+	c := newPageContext(newGraph(), s, pg)
+	c.drawWires(2)
+	if len(s.Items) != 5 || s.Items[4].Kind != "junction" || s.Items[4].Points[0] != (point{-64, -64}).xy() {
+		t.Fatal("junctions must only join wires on the same net")
+	}
+	if c.touch(point{64, -64}, 0, 0) != 0 || c.touch(point{64, -64}, 3, 0) != c.local(2) {
+		t.Fatal("ambiguous contact or explicit wire")
+	}
+}
+
+func TestMissingSubsheetLimit(t *testing.T) {
+	pg := &page{blocks: []block{{folder: "missing"}}}
+	d := &dsn{lib: &library{}, folders: map[string][]*page{"root": {pg}}}
+	i := importer{doc: &Document{Pages: make([]*Sheet, maxSheets-1)}, graph: newGraph(), active: map[string]bool{}}
+	if err := i.walk(designFolder{dsn: d, folder: "root"}, "/", nil, 0); err == nil || len(i.doc.Pages) > maxSheets {
+		t.Fatal("missing sheet exceeded page budget")
 	}
 }

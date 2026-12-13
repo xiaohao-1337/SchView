@@ -67,7 +67,7 @@ enum AppLanguage: String, CaseIterable {
 }
 
 @MainActor struct LanguageMenu: View {
-  let work: Workspace
+  @EnvironmentObject private var windows: DesignWindows
   private var selected: AppLanguage {
     AppLanguage.saved(in: .standard, domain: Bundle.main.bundleIdentifier ?? "")
   }
@@ -97,11 +97,7 @@ enum AppLanguage: String, CaseIterable {
     UserDefaults.standard.synchronize()
     let config = NSWorkspace.OpenConfiguration()
     config.createsNewApplicationInstance = true
-    if let file = work.source {
-      config.arguments =
-        ["--reopen-schematic", file.path]
-        + (work.sourceRoot.map { ["--reopen-root", $0.path] } ?? [])
-    }
+    config.arguments = windows.reopenArguments
     NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config) { app, _ in
       Task { @MainActor in
         if app != nil {

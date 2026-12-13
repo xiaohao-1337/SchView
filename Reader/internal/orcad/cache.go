@@ -8,44 +8,30 @@ import (
 	"schview/internal/diagnostic"
 )
 
-// symPin keeps the original slot index, including skipped slots. hot is the connection point.
+// Slot indices include gaps. The hot point defines electrical contact.
 type symPin struct {
 	slot     int
 	name     string
-	portType uint32
 	leg, hot point
 }
 
-// libPart is a cached LibraryPart (type 24): a symbol's drawing and pins, plus the part properties
-// every placement inherits.
 type libPart struct {
 	pins  []symPin
 	draw  drawing
 	props map[string]string
-	// showNames and showNumbers are the part's last two bytes: bit 0 shows the pins' names and
-	// bit 2 hides their numbers.
+	// In the trailing flags, bit 0 shows names and bit 2 hides numbers.
 	showNames, showNumbers bool
 }
 
-// symbol is a cached symbol a page places that is not a part: a power symbol, a port, an off-page
-// connector or a title block.
+// Ports, power symbols, off-page connectors and title blocks share this layout.
 type symbol struct {
 	pins []symPin
 	draw drawing
 }
 
-// pkgDevice is one unit of a package. pins[slot] is the pin number of symbol slot slot, or "" for
-// an empty slot.
-type pkgDevice struct {
-	unit string
-	pins []string
-}
-
-// pkg is a cached Package (type 31): the physical part's footprint and its units.
-type pkg struct {
-	footprint string
-	devices   []pkgDevice
-}
+// Empty slots retain their physical pin indices.
+type pkgDevice struct{ pins []string }
+type pkg struct{ devices []pkgDevice }
 
 // Page symbols with the same name can have different hot points in different libraries.
 type cache struct {
@@ -126,8 +112,7 @@ func parseCache(b []byte, lib *library) (*cache, error) {
 	return out, nil
 }
 
-// symbolPins tries prefix offsets in order, so unknown drawing records can precede the pins.
-// A candidate must contain the full slot list and the following property count.
+// Unknown drawing records can precede the pin slots. Validate the trailing count too.
 func symbolPins(b []byte, f frame) ([]symPin, int) {
 	for _, s := range sortedStops(f) {
 		if s <= f.body {
@@ -149,7 +134,7 @@ func symbolPins(b []byte, f frame) ([]symPin, int) {
 			sp.leg = point{c.i32(), c.i32()}
 			sp.hot = point{c.i32(), c.i32()}
 			c.skip(4) // shape bits and two uninitialised bytes
-			sp.portType = c.u32()
+			c.skip(4) // port type
 			if c.err == nil {
 				pins = append(pins, sp)
 				c.p = pf.end()
@@ -175,13 +160,15 @@ func parsePackage(b []byte, f frame) (*pkg, error) {
 	c.lzt() // source library
 	c.lzt() // ref-des prefix
 	c.lzt()
-	p := &pkg{footprint: c.lzt()}
+	c.lzt() // footprint
+	p := &pkg{}
 	for n := int(c.u16()); n > 0 && c.err == nil; n-- {
 		df := c.frame()
 		if c.err == nil && df.typ != typeDevice {
 			c.fail("package device is a type-%@ structure", df.typ)
 		}
-		d := pkgDevice{unit: c.lzt()}
+		c.lzt() // unit
+		var d pkgDevice
 		c.lzt() // ref-des
 		for slots := int(c.u16()); slots > 0 && c.err == nil; slots-- {
 			if c.need(2) && b[c.p] == 0xFF && b[c.p+1] == 0xFF {

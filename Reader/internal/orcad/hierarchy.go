@@ -3,15 +3,11 @@ package orcad
 
 import "schview/internal/diagnostic"
 
-// occurrence links a part or block to its placement ID in the parent page.
 type occurrence struct {
-	target uint32
-	folder string // "" for a part
 	ref    string // the occurrence's designator, "" when the design annotates instances instead
 	nested *scope
 }
 
-// scope is the occurrences at one point of an instantiation path.
 type scope struct {
 	occ map[uint32]*occurrence // by target
 }
@@ -45,7 +41,6 @@ func parseHierarchy(b []byte) (*scope, error) {
 	return s, nil
 }
 
-// maxDepth bounds the occurrence tree, so a damaged stream cannot recurse without end.
 const maxDepth = 64
 
 func readScope(c *cursor, depth int) *scope {
@@ -74,12 +69,13 @@ func readScope(c *cursor, depth int) *scope {
 	for n := int(c.u16()); n > 0 && c.err == nil; n-- {
 		c.frame()
 		c.u32() // the occurrence's own id
-		o := &occurrence{target: c.u32()}
+		target := c.u32()
+		var o occurrence
 		if c.u8() != typeOccurrence && c.err == nil {
 			c.fail("occurrence has no inner marker")
 		}
 		c.skip(8)
-		o.folder = c.lzt()
+		c.lzt() // folder
 		o.ref = c.lzt()
 		c.u32() // the unit this occurrence overrides
 		for pins := int(c.u16()); pins > 0 && c.err == nil; pins-- {
@@ -88,7 +84,7 @@ func readScope(c *cursor, depth int) *scope {
 		}
 		o.nested = readScope(c, depth+1)
 		if c.err == nil {
-			s.occ[o.target] = o
+			s.occ[target] = &o
 		}
 	}
 	return s

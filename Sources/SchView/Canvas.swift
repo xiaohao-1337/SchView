@@ -10,6 +10,9 @@ struct SheetCanvas: NSViewRepresentable {
     viewport = workspace.viewport
   }
   func makeNSView(context: Context) -> SchematicView { SchematicView(workspace) }
+  static func dismantleNSView(_ nsView: SchematicView, coordinator: ()) {
+    nsView.releaseDrawings()
+  }
   func updateNSView(_ nsView: SchematicView, context: Context) {
     nsView.refreshDisplay()
   }
@@ -26,6 +29,8 @@ struct SheetCanvas: NSViewRepresentable {
     super.init(frame: .zero)
     wantsLayer = true
     layer?.masksToBounds = true
+    images.countLimit = 16
+    images.totalCostLimit = 32 * 1024 * 1024
     recentSheets.countLimit = 3
     recentSheets.totalCostLimit = 16_000 // Cost is measured in source drawing items.
     setAccessibilityElement(true)
@@ -39,6 +44,18 @@ struct SheetCanvas: NSViewRepresentable {
   private let recentSheets = NSCache<NSNumber, PreparedSheet>()
   private var preparedSheet: PreparedSheet?
   private var boardDrawing: BoardDrawing?
+  private var panFrame: BoardPanFrame?
+  private var scrolling = false
+
+  func releaseDrawings() {
+    panFrame = nil
+    boardDrawing = nil
+    preparedSheet = nil
+    layoutIndex = nil
+    layoutPage = -1
+    recentSheets.removeAllObjects()
+    images.removeAllObjects()
+  }
 
   private struct DisplayState: Equatable {
     let view: Viewport
@@ -53,8 +70,12 @@ struct SheetCanvas: NSViewRepresentable {
       visibility: workspace.boardVisibility)
     guard lastDisplayIndex !== workspace.index || state != lastDisplayState else { return false }
     if lastDisplayIndex !== workspace.index || lastDisplayState?.view.page != state.view.page {
+      anchor = nil
+      scrolling = false
+      panFrame = nil
       setAccessibilityLabel(L10n.text(workspace.isBoard ? "PCB canvas" : "Schematic canvas"))
     }
+    if lastDisplayState?.view.zoom != state.view.zoom { panFrame = nil }
     lastDisplayIndex = workspace.index
     lastDisplayState = state
     needsDisplay = true
@@ -62,6 +83,7 @@ struct SheetCanvas: NSViewRepresentable {
   }
   override func viewDidChangeEffectiveAppearance() {
     super.viewDidChangeEffectiveAppearance()
+    panFrame = nil
     needsDisplay = true
   }
   var scale: CGFloat {
@@ -75,9 +97,10 @@ struct SheetCanvas: NSViewRepresentable {
         * zoom)
   }
   func screen(_ p: CGPoint) -> CGPoint {
-    CGPoint(
-      x: bounds.midX + (p.x - workspace.view.center.x) * scale,
-      y: bounds.midY + (p.y - workspace.view.center.y) * scale)
+    let center = workspace.view.center
+    let scale = self.scale
+    return CGPoint(x: bounds.midX + (p.x - center.x) * scale,
+                   y: bounds.midY + (p.y - center.y) * scale)
   }
   func sheet(_ p: CGPoint) -> CGPoint {
     sheet(p, scale: scale)
@@ -104,7 +127,7 @@ struct SheetCanvas: NSViewRepresentable {
     ctx.setLineCap(.round)
     ctx.setLineJoin(.round)
     if layoutIndex !== workspace.index || layoutPage != workspace.view.page {
-      if layoutIndex !== workspace.index { recentSheets.removeAllObjects() }
+      if layoutIndex !== workspace.index { releaseDrawings() }
       if page.layers != nil {
         preparedSheet = nil
         boardDrawing = BoardDrawing(page)
@@ -123,6 +146,10 @@ struct SheetCanvas: NSViewRepresentable {
       layoutPage = workspace.view.page
     }
     if let boardDrawing {
+      // A layer display list otherwise retains thousands of drawing commands for the whole board.
+      if workspace.view.zoom < 8, page.items.count >= 4096, dirtyRect.contains(bounds),
+        ctx.ctm.d > 0, NSGraphicsContext.current?.isDrawingToScreen == true, ctx.width == 0,
+        drawBoardImage(boardDrawing, in: ctx, scale: scale, origin: origin) { return }
       boardDrawing.draw(workspace: workspace, in: ctx, scale: scale)
       return
     }
@@ -145,7 +172,7 @@ struct SheetCanvas: NSViewRepresentable {
         }
       }
     }
-    if let i = workspace.preview ?? workspace.view.selected {
+    if let i = workspace.preview ?? workspace.view.selected, page.items.indices.contains(i) {
       let it = page.items[i]
       let pad = 4 / scale
       ctx.setStrokeColor(accent.cgColor)
@@ -166,7 +193,53 @@ struct SheetCanvas: NSViewRepresentable {
       label.draw(in: ctx, palette: palette, highlighting: highlighting)
     }
   }
-  private func stroke(_ points: [CGPoint], _ ctx: CGContext, color: NSColor, width: CGFloat) {
+  private func drawBoardImage(
+    _ drawing: BoardDrawing, in ctx: CGContext, scale: CGFloat, origin: CGPoint
+  ) -> Bool {
+    let density = layer?.contentsScale ?? 1
+    let w = (bounds.width * density).rounded(.up)
+    let h = (bounds.height * density).rounded(.up)
+    guard w > 0, h > 0, w * h <= 6_291_456,
+      let space = window?.colorSpace?.cgColorSpace ?? CGColorSpace(name: CGColorSpace.sRGB), space.model == .rgb,
+      let bitmap = CGContext(data: nil, width: Int(w), height: Int(h),
+        bitsPerComponent: 8, bytesPerRow: 0, space: space,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+    let pixels = CGRect(x: 0, y: 0, width: w, height: h)
+    let transform = CGAffineTransform(translationX: origin.x * density, y: h - origin.y * density)
+      .scaledBy(x: scale * density, y: -scale * density)
+    let panning = workspace.view.zoom >= 4 && (scrolling || (dragged && anchor != nil))
+    let strips = panning ? panFrame?.reuse(in: bitmap, transform: transform, workspace: workspace) : nil
+    panFrame = nil
+    bitmap.setLineCap(.round)
+    bitmap.setLineJoin(.round)
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(cgContext: bitmap, flipped: true)
+    for region in strips ?? [pixels] {
+      bitmap.saveGState()
+      if region != pixels { bitmap.clip(to: region) }
+      bitmap.setFillColor(BoardDrawing.background.cgColor)
+      bitmap.fill(region)
+      bitmap.concatenate(transform)
+      drawing.draw(workspace: workspace, in: bitmap, scale: scale, bitmapBounds: pixels)
+      bitmap.restoreGState()
+    }
+    NSGraphicsContext.restoreGraphicsState()
+    guard let image = bitmap.makeImage() else { return false }
+    if panning {
+      panFrame = BoardPanFrame(image: image, transform: transform, workspace: workspace, reusedPixels: strips != nil)
+    }
+    ctx.concatenate(transform.inverted())
+    ctx.interpolationQuality = .none
+    ctx.draw(image, in: pixels)
+    return true
+  }
+
+  private func finishPan() {
+    if panFrame?.reusedPixels == true { needsDisplay = true }
+    panFrame = nil
+  }
+
+  private func stroke(_ points: DrawingPoints, _ ctx: CGContext, color: NSColor, width: CGFloat) {
     guard let first = points.first else { return }
     ctx.beginPath()
     ctx.move(to: first)
@@ -181,20 +254,20 @@ struct SheetCanvas: NSViewRepresentable {
     let pts = it.points
     guard let p = pts.first else { return }
     let ink = palette.ink
-    ctx.setStrokeColor(ink.cgColor)
-    if let bgr = it.fillColor, it.filled == true {
-      ctx.setFillColor(palette.symbolFill(bgr).cgColor)
-    } else {
-      ctx.setFillColor(ink.cgColor)
+    if it.filled == true {
+      ctx.setFillColor((it.fillColor.map(palette.symbolFill) ?? ink).cgColor)
     }
-    ctx.setLineWidth(width)
     switch it.kind {
     case "image":
       if let bytes = it.image {
         let key = bytes as NSData
         let cached = images.object(forKey: key)
         if let image = cached ?? NSImage(data: bytes) {
-          if cached == nil { images.setObject(image, forKey: key) }
+          if cached == nil {
+            let pixels = image.size.width * image.size.height
+            let cost = max(bytes.count, Int(exactly: pixels * 4) ?? bytes.count)
+            images.setObject(image, forKey: key, cost: cost)
+          }
           image.draw(
             in: bounds, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true,
             hints: nil)
@@ -211,6 +284,8 @@ struct SheetCanvas: NSViewRepresentable {
           width: width)
       }
     case "rect", "ellipse":
+      ctx.setStrokeColor(ink.cgColor)
+      ctx.setLineWidth(width)
       ctx.beginPath()
       if it.kind == "rect" { ctx.addRect(bounds) } else { ctx.addEllipse(in: bounds) }
       ctx.drawPath(using: it.filled == true ? .fillStroke : .stroke)
@@ -241,12 +316,17 @@ struct SheetCanvas: NSViewRepresentable {
     return hypot(p.x - a.x - t * x, p.y - a.y - t * y)
   }
   func hits(at position: CGPoint) -> [Int] {
-    guard let page = workspace.page else { return [] }
-    let pos = sheet(position)
+    guard let page = workspace.page, let index = workspace.index else { return [] }
+    let scale = self.scale
+    let pos = sheet(position, scale: scale)
+    let spatial = index.spatial[workspace.view.page]
+    if page.layers != nil {
+      return spatial.padHits(at: pos, tolerance: 3 / scale, page: page, visibility: workspace.boardVisibility)
+    }
     let tol = 5 / scale
     var hits: [(Int, CGFloat)] = []
     var parts: [Int] = []
-    for i in workspace.index?.spatial[workspace.view.page].near(pos, radius: tol) ?? [] {
+    for i in spatial.near(pos, radius: tol) {
       let it = page.items[i]
       switch it.kind {
       case "pin", "wire", "bus":
@@ -279,8 +359,9 @@ struct SheetCanvas: NSViewRepresentable {
     }
   }
   override func mouseUp(with e: NSEvent) {
-    if !dragged && !workspace.isBoard { workspace.clicked(hits(at: convert(e.locationInWindow, from: nil))) }
+    if !dragged, anchor != nil { workspace.clicked(hits(at: convert(e.locationInWindow, from: nil))) }
     anchor = nil
+    finishPan()
   }
   private func zoom(_ factor: CGFloat, at p: CGPoint) {
     var view = workspace.view
@@ -297,7 +378,11 @@ struct SheetCanvas: NSViewRepresentable {
     zoom(1 + e.magnification, at: convert(e.locationInWindow, from: nil))
   }
   override func scrollWheel(with e: NSEvent) {
-    if e.hasPreciseScrollingDeltas && !e.modifierFlags.contains(.command) {
+    let precise = e.hasPreciseScrollingDeltas && !e.modifierFlags.contains(.command)
+    let phase = e.phase.union(e.momentumPhase)
+    scrolling = precise && !phase.intersection([.began, .changed]).isEmpty
+    if !scrolling { finishPan() }
+    if precise {
       let center = workspace.view.center
       let scale = self.scale
       workspace.view.center = CGPoint(x: center.x - e.scrollingDeltaX / scale,

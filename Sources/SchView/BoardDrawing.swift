@@ -44,7 +44,7 @@ final class BoardDrawing {
     case 0x9f6, 0xdfa: return .systemTeal
     default:
       return NSColor(
-        calibratedHue: CGFloat((layer * 47) % 360) / 360,
+        calibratedHue: CGFloat((layer % 360 * 47) % 360) / 360,
         saturation: 0.48, brightness: 0.85, alpha: 1)
     }
   }
@@ -79,25 +79,27 @@ final class BoardDrawing {
   }
 
   private enum Stroke {
-    case segment([CGPoint])
-    case path(CGPath)
+    case segment(CGPoint, CGPoint)
+    case polyline(DrawingPoints)
+    case rectangle(CGRect)
+    case ellipse(CGRect)
   }
 
   private enum Fill {
     case ellipse(CGRect)
-    case path(CGPath)
+    case rectangle(CGRect)
+    case polygon(DrawingPoints)
   }
 
   private enum Shape {
+    case pad(CGRect, net: Int?)
     case stroke(Stroke, CGFloat)
     case fill(Fill, hole: CGRect?)
     case legend(Legend)
   }
 
   private struct Entry {
-    let index, layer, ink: Int
-    let object: BoardObject
-    let bounds: CGRect
+    let index, ink: Int
     let shape: Shape
   }
 
@@ -123,21 +125,37 @@ final class BoardDrawing {
     }
   }
 
+  private let bands = BoardBands()
   private let page: Sheet
-  private let entries: [Entry]
-  private let styles: [Style]
+  private var styles: [Style] = []
+  private static let padHighlight = CGColor(srgbRed: 0.1, green: 1, blue: 0.9, alpha: 1)
+  private var visibleHighlights: [CGRect] = []
   private var lastVisibility: BoardVisibility?
-  private var visibleEntries = DrawingRegions<Int>()
+  private var visibleEntries = DrawingRegions<Entry>()
+  private var localRegion = CGRect.null
+  private var localNet: Int?
+  private var localGeometry: [Int] = []
+  private var localOverlays: [Int] = []
 
   init(_ page: Sheet) {
     self.page = page
+  }
+
+  private func updateVisibility(_ next: BoardVisibility) {
+    guard lastVisibility != next else { return }
+    localRegion = .null
+    localGeometry.removeAll()
+    localOverlays.removeAll()
+    styles.removeAll(keepingCapacity: true)
     var groups = [BoardObject: [Int]]()
     for (i, item) in page.items.enumerated() {
-      if let kind = BoardObject(item: item) { groups[kind, default: []].append(i) }
+      guard let layer = item.layer, let kind = BoardObject(item: item),
+        next.shows(layer: layer, ref: item.ref, object: kind.rawValue) else { continue }
+      groups[kind, default: []].append(i)
     }
-    var entries: [Entry] = []
-    entries.reserveCapacity(page.items.count)
-    var styles: [Style] = []
+    let count = groups.values.reduce(0) { $0 + $1.count }
+    // Local pans reuse ordered candidates. Only large boards need a second spatial index.
+    visibleEntries = DrawingRegions(capacity: count, indexed: count > 32_768)
     var slots: [Style: Int] = [:]
     for kind in BoardObject.allCases {
       for i in groups[kind] ?? [] {
@@ -160,12 +178,10 @@ final class BoardDrawing {
           styles.append(style)
         }
         let pad = (item.strokeWidth ?? 0) / 2
-        entries.append(Entry(index: i, layer: layer, ink: slot, object: kind,
-                             bounds: bounds.insetBy(dx: -pad, dy: -pad), shape: shape))
+        visibleEntries.append(Entry(index: i, ink: slot, shape: shape), in: bounds.insetBy(dx: -pad, dy: -pad))
       }
     }
-    self.entries = entries
-    self.styles = styles
+    lastVisibility = next
   }
 
   private static func geometry(
@@ -173,79 +189,165 @@ final class BoardDrawing {
   ) -> Shape {
     let width = item.strokeWidth ?? 0
     if item.filled != true && item.points.count == 2 && item.kind != "footprint" && kind != .via {
-      return .stroke(.segment(item.points), width)
+      return .stroke(.segment(first, item.points[1]), width)
     }
     let hole = item.hole.flatMap { size -> CGRect? in
       guard size > 0 else { return nil }
       let box = bounds.insetBy(dx: -width / 2, dy: -width / 2)
       return CGRect(x: box.midX - size / 2, y: box.midY - size / 2, width: size, height: size)
     }
+    // The Allegro reader represents a pad by its placed bounding rectangle.
+    if kind == .pad && item.filled == true { return .pad(bounds, net: item.net) }
     if kind == .via && item.filled == true { return .fill(.ellipse(bounds), hole: hole) }
 
-    let path = CGMutablePath()
-    switch kind {
-    case .footprint where item.kind == "footprint": path.addRect(bounds)
-    case .via: path.addEllipse(in: bounds)
-    default:
-      path.move(to: first)
-      for point in item.points.dropFirst() { path.addLine(to: point) }
-      if item.filled == true { path.closeSubpath() }
+    if item.kind == "footprint" {
+      if item.filled == true { return .fill(.rectangle(bounds), hole: hole) }
+      return .stroke(.rectangle(bounds), width)
     }
-    if item.filled == true { return .fill(.path(path), hole: hole) }
-    return .stroke(.path(path), width)
+    if kind == .via { return .stroke(.ellipse(bounds), width) }
+    if item.filled == true { return .fill(.polygon(item.points), hole: hole) }
+    return .stroke(.polyline(item.points), width)
   }
 
-  private func updateVisibility(_ next: BoardVisibility) {
-    guard lastVisibility != next else { return }
-    var regions = DrawingRegions<Int>()
-    for (i, entry) in entries.enumerated() {
-      if next.shows(layer: entry.layer, ref: page.items[entry.index].ref, object: entry.object.rawValue) {
-        regions.append(i, in: entry.bounds)
+  private func prepareLocalRegion(_ viewport: CGRect, activeNet: Int?) {
+    if localNet == activeNet, localRegion.contains(viewport),
+      localRegion.width <= 2 * viewport.width, localRegion.height <= 2 * viewport.height { return }
+    localNet = activeNet
+    localRegion = viewport.insetBy(dx: -viewport.width / 8, dy: -viewport.height / 8)
+    localGeometry.removeAll(keepingCapacity: true)
+    localOverlays.removeAll(keepingCapacity: true)
+    // Legends follow all geometry in paint order. Highlighted pads go above legends.
+    visibleEntries.forEachIndexed(in: localRegion) { i, entry, _ in
+      switch entry.shape {
+      case .legend: localOverlays.append(i)
+      case .pad(_, let net) where activeNet != nil && net == activeNet: localOverlays.append(i)
+      default: localGeometry.append(i)
       }
     }
-    visibleEntries = regions
-    lastVisibility = next
   }
 
-  @MainActor func draw(workspace: Workspace, in ctx: CGContext, scale: CGFloat) {
+  private func denseRegion(_ viewport: CGRect, minimum: Int) -> Bool {
+    guard localGeometry.count >= minimum else { return false }
+    var count = 0
+    for i in localGeometry where viewport.intersects(visibleEntries.bounds(at: i)) {
+      count += 1
+      if count == minimum { return true }
+    }
+    return false
+  }
+
+  private struct Painter {
+    let ctx: CGContext
+    let background: CGColor
+    let minimumWidth: CGFloat
+    var segment = [CGPoint.zero, CGPoint.zero]
+    var strokeInk = -1
+    var strokeWidth: CGFloat = 0
+
+    private func addPolyline(_ points: DrawingPoints) {
+      ctx.move(to: points[0])
+      for i in 1..<points.count { ctx.addLine(to: points[i]) }
+    }
+
+    mutating func paint(_ entry: Entry, color: CGColor) {
+      switch entry.shape {
+      case .pad(let box, _):
+        ctx.setFillColor(color)
+        ctx.fill(box)
+      case .stroke(let outline, let width):
+        if strokeInk != entry.ink {
+          ctx.setStrokeColor(color)
+          strokeInk = entry.ink
+        }
+        let line = max(minimumWidth, width)
+        if strokeWidth != line {
+          ctx.setLineWidth(line)
+          strokeWidth = line
+        }
+        switch outline {
+        case .segment(let a, let b):
+          segment[0] = a
+          segment[1] = b
+          ctx.strokeLineSegments(between: segment)
+          return
+        case .polyline(let points): addPolyline(points)
+        case .rectangle(let box): ctx.addRect(box)
+        case .ellipse(let box): ctx.addEllipse(in: box)
+        }
+        ctx.strokePath()
+      case .fill(let fill, let hole):
+        ctx.setFillColor(color)
+        switch fill {
+        case .ellipse(let box): ctx.fillEllipse(in: box)
+        case .rectangle(let box): ctx.fill(box)
+        case .polygon(let points):
+          addPolyline(points)
+          ctx.closePath()
+          ctx.fillPath()
+        }
+        if let hole {
+          ctx.setFillColor(background)
+          ctx.fillEllipse(in: hole)
+        }
+      case .legend: break
+      }
+    }
+  }
+
+  @MainActor func draw(workspace: Workspace, in ctx: CGContext, scale: CGFloat, bitmapBounds: CGRect? = nil) {
     updateVisibility(workspace.boardVisibility)
-    let viewport = ctx.boundingBoxOfClipPath.insetBy(dx: -3 / scale, dy: -3 / scale)
+    let clip = ctx.boundingBoxOfClipPath
+    let viewport = clip.insetBy(dx: -3 / scale, dy: -3 / scale)
+    let frame = bitmapBounds?.applying(ctx.ctm.inverted()).insetBy(dx: -3 / scale, dy: -3 / scale) ?? viewport
     let selected = workspace.view.selected
     let backgroundColor = Self.background.cgColor
     let inks = styles.map { $0.resolve() }
     let minimumWidth = 0.8 / scale
-    visibleEntries.forEach(in: viewport) { i, _ in
-      let entry = entries[i]
+    let activeNet = workspace.activeNet
+    visibleHighlights.removeAll(keepingCapacity: true)
+    let local = frame.width * 2 < page.width || frame.height * 2 < page.height
+    var painter = Painter(ctx: ctx, background: backgroundColor, minimumWidth: minimumWidth)
+    func draw(_ entry: Entry) {
       let ink = inks[entry.ink]
       switch entry.shape {
-      case .stroke(let outline, let width):
-        ctx.setStrokeColor(ink.color)
-        ctx.setLineWidth(max(minimumWidth, width))
-        switch outline {
-        case .segment(let points): ctx.strokeLineSegments(between: points)
-        case .path(let path):
-          ctx.addPath(path)
-          ctx.strokePath()
-        }
-      case .fill(let fill, let hole):
-        ctx.setFillColor(ink.color)
-        switch fill {
-        case .ellipse(let box): ctx.fillEllipse(in: box)
-        case .path(let path):
-          ctx.addPath(path)
-          ctx.fillPath()
-        }
-        if let hole {
-          ctx.setFillColor(backgroundColor)
-          ctx.fillEllipse(in: hole)
-        }
+      case .pad(let box, let net) where activeNet != nil && net == activeNet:
+        visibleHighlights.append(box)
       case .legend(let legend):
         guard legend.height * scale >= 3 || entry.index == selected else { return }
         ctx.saveGState()
         ctx.concatenate(legend.transform)
         legend.text.draw(at: legend.origin, withAttributes: [.font: Self.font, .foregroundColor: ink.text])
         ctx.restoreGState()
+      default:
+        painter.paint(entry, color: ink.color)
       }
+    }
+    if local {
+      prepareLocalRegion(frame, activeNet: activeNet)
+      let zoom = workspace.view.zoom
+      let parallel = zoom >= 4 && denseRegion(viewport, minimum: zoom >= 8 ? 256 : 1024) &&
+        bands.draw(in: ctx, background: backgroundColor, wholeBitmap: bitmapBounds != nil) {
+          [visibleEntries, localGeometry] band, region in
+          // Bounds already include the stroke. Keep a fringe for hairlines and antialiasing.
+          let fringe = minimumWidth / 2 + 1 / min(band.ctm.a, -band.ctm.d)
+          let area = region.insetBy(dx: -fringe, dy: -fringe)
+          var tile = Painter(ctx: band, background: backgroundColor, minimumWidth: minimumWidth)
+          visibleEntries.forEach(in: area, among: localGeometry) { entry in
+            tile.paint(entry, color: inks[entry.ink].color)
+          }
+        }
+      if !parallel {
+        bands.clear()
+        visibleEntries.forEach(in: viewport, among: localGeometry, draw)
+      }
+      visibleEntries.forEach(in: viewport, among: localOverlays, draw)
+    } else {
+      bands.clear()
+      visibleEntries.forEach(in: viewport) { entry, _ in draw(entry) }
+    }
+    if !visibleHighlights.isEmpty {
+      ctx.setFillColor(Self.padHighlight)
+      ctx.fill(visibleHighlights)
     }
     if let item = workspace.selection, workspace.boardItemVisible(item) {
       let box = item.kind == "legend" ? Self.textBounds(item) : item.bounds

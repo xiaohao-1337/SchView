@@ -10,7 +10,6 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"math"
-	"os"
 	"path/filepath"
 	"sort"
 
@@ -60,7 +59,7 @@ func Read(path string) (*schematic.Document, error) {
 	if err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(path)
+	data, err := inputfile.Read(path)
 	if err != nil {
 		return nil, err
 	}
@@ -113,8 +112,11 @@ func (b *board) collect() {
 	if b.version >= 174 {
 		ext = 4
 	}
+	objects := 0
 	for _, r := range b.order {
 		switch r[0] {
+		case 1, 0x15, 0x16, 0x17, 0x32, 0x33, 0x30, 0x2d:
+			objects++
 		case 0x1b:
 			b.nets[r.u32(4)] = b.strings[r.u32(12)]
 		case 0x36:
@@ -129,6 +131,7 @@ func (b *board) collect() {
 			}
 		}
 	}
+	b.page.Items = make([]schematic.Item, 0, objects)
 	for _, r := range b.order {
 		switch r[0] {
 		case 1, 0x15, 0x16, 0x17:
@@ -243,7 +246,8 @@ func (b *board) arc(r block, ends []schematic.XY) []schematic.XY {
 		sweep -= 2 * math.Pi
 	}
 	steps := int(math.Ceil(math.Abs(sweep) / (math.Pi / 24)))
-	points := []schematic.XY{a}
+	points := make([]schematic.XY, 1, max(2, steps+1))
+	points[0] = a
 	for i := 1; i < steps; i++ {
 		sin, cos := math.Sincos(start + sweep*float64(i)/float64(steps))
 		points = append(points, schematic.XY{x + radius*cos, y + radius*sin})

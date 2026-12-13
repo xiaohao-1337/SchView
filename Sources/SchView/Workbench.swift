@@ -12,6 +12,7 @@ private struct ZoomPercentage: View {
 }
 
 struct Workbench: View {
+  @EnvironmentObject private var windows: DesignWindows
   @ObservedObject var work: Workspace
   @FocusState private var searchFocus: Bool
   @StateObject private var panels = SidebarLayout()
@@ -41,13 +42,17 @@ struct Workbench: View {
         Divider()
         HStack(spacing: 14) {
           Label(L10n.text("Read-only"), systemImage: "lock").foregroundStyle(accent)
-          Text(L10n.text("Format %@", index.model.format))
-          if let layers = work.page?.layers {
-            Text(L10n.text("Layers · %@", String(layers.count)))
+          if work.isBoard, let pad = work.selection, pad.kind == "pad" {
+            boardPadStatus(pad, index)
           } else {
-            Text(L10n.text("Sheets · %@", String(index.model.pages.count)))
+            Text(L10n.text("Format %@", index.model.format))
+            if let layers = work.page?.layers {
+              Text(L10n.text("Layers · %@", String(layers.count)))
+            } else {
+              Text(L10n.text("Sheets · %@", String(index.model.pages.count)))
+            }
+            Text(index.cached ? L10n.text("Index reused") : L10n.text("Index built"))
           }
-          Text(index.cached ? L10n.text("Index reused") : L10n.text("Index built"))
           Spacer()
           let warnings = index.model.pages.reduce(0) { $0 + $1.warnings.count }
           if warnings > 0 {
@@ -67,10 +72,10 @@ struct Workbench: View {
               "Find schematic connections or locate markings on an Allegro PCB.")
           ).foregroundStyle(.secondary)
           HStack {
-            Button(L10n.text("Open Design…")) { work.openPanel() }.buttonStyle(
+            Button(L10n.text("Open Design…")) { windows.openPanel(from: work) }.buttonStyle(
               .borderedProminent
             ).tint(accent)
-            Button(L10n.text("Try the Clay R6 Sample")) { work.sample() }
+            Button(L10n.text("Try the Clay R6 Sample")) { windows.sample(from: work) }
           }.controlSize(.large)
         }.padding(40).frame(maxWidth: .infinity, maxHeight: .infinity)
       } else {
@@ -87,7 +92,7 @@ struct Workbench: View {
     .toolbar {
       ToolbarItemGroup(placement: .navigation) {
         Button {
-          work.openPanel()
+          windows.openPanel(from: work)
         } label: {
           Label(L10n.text("Open Design"), systemImage: "folder")
         }.help(L10n.text("Open design (⌘O)"))
@@ -117,8 +122,7 @@ struct Workbench: View {
           ) { panels.toggleCanvasOnly() }
         }
       }
-      ToolbarItem(placement: .primaryAction) { LanguageMenu(work: work) }
-      ToolbarItem { if let file = work.source { Text(file.lastPathComponent).font(.headline) } }
+      ToolbarItem(placement: .primaryAction) { LanguageMenu() }
     }
     .onChange(of: work.index.map(ObjectIdentifier.init)) { loaded in
       panels.showBoardSearchTypes = false
@@ -127,8 +131,8 @@ struct Workbench: View {
       guard loaded != nil, work.isBoard || panels.visible.isEmpty else { return }
       for side in Sidebar.allCases where !panels.visible.contains(side) { panels.toggle(side) }
     }
-    .onReceive(NotificationCenter.default.publisher(for: .focusSchSearch)) { _ in
-      guard work.index != nil else { return }
+    .onReceive(NotificationCenter.default.publisher(for: .focusSchSearch)) { event in
+      guard event.object as? Workspace === work, work.index != nil else { return }
       let side: Sidebar = work.isBoard ? .inspector : .project
       if panels.visible.contains(side) {
         searchFocus = true
@@ -227,7 +231,7 @@ struct Workbench: View {
         .plain
       ).focused($searchFocus)
         .onSubmit {
-          if work.results.count == 1, let target = work.results.first { work.jump(target) }
+          if work.submitSearch(), !panels.visible.contains(.inspector) { panels.toggle(.inspector) }
         }
       if !work.query.isEmpty { clearSearchButton }
     }.padding(8).background(.background, in: RoundedRectangle(cornerRadius: 7)).padding(10)
@@ -307,6 +311,28 @@ struct Workbench: View {
         }.frame(maxWidth: .infinity, alignment: .leading)
       }.toggleStyle(.checkbox).font(.callout)
     }.background(Color(nsColor: .controlBackgroundColor))
+  }
+
+  @ViewBuilder private func boardPadStatus(_ pad: DrawingItem, _ index: Index) -> some View {
+    let net = pad.net.map(index.model.netName) ?? L10n.text("No net")
+    let info = L10n.text("Ref %@ · Pin %@ · Net %@", pad.ref ?? "—", pad.number ?? "—", net)
+    Text(verbatim: info).font(.callout.weight(.medium)).foregroundStyle(.primary)
+      .lineLimit(1).textSelection(.enabled).help(info)
+    if !work.candidates.isEmpty, let page = work.page {
+      let visible = work.candidates.filter { work.boardItemVisible(page.items[$0]) }
+      if visible.count > 1 {
+        Menu(L10n.text("Choose pad (%@)", String(visible.count))) {
+          ForEach(visible, id: \.self) { i in
+            let item = page.items[i]
+            let layer = page.layers?.first { $0.id == item.layer }?.name
+            Button([item.title, item.net.map(index.model.netName) ?? L10n.text("No net"), layer]
+              .compactMap { $0 }.joined(separator: " · ")) {
+              work.selectPad(i, among: visible)
+            }
+          }
+        }.fixedSize()
+      }
+    }
   }
 
   private func boardSearch(_ index: Index) -> some View {

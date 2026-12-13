@@ -7,7 +7,11 @@ private func fingerprint(_ data: Data) -> String {
   SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
 }
 private func digest(_ path: String) throws -> String {
-  try fingerprint(Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe))
+  var info = stat()
+  guard stat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+    throw SchError(L10n.text("%@ is not a regular file.", path))
+  }
+  return try fingerprint(Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe))
 }
 private func matchesFileTarget(_ path: String, _ expected: String) -> Bool {
   guard let target = realpath(path, nil) else { return false }
@@ -39,95 +43,108 @@ final class Index {
     spatial = model.pages.map(PageSpatialIndex.init)
     tree = PageTree(model.pages)
     var placements: [String: [Target]] = [:]
-    for (p, page) in model.pages.enumerated() where page.layers != nil {
-      for (i, item) in page.items.enumerated() where item.kind == "footprint" {
-        if let ref = item.ref { placements[ref, default: []].append(Target(page: p, item: i)) }
+    for (p, page) in model.pages.enumerated() {
+      if page.layers != nil {
+        for (i, item) in page.items.enumerated() where item.kind == "footprint" {
+          if let ref = item.ref { placements[ref, default: []].append(Target(page: p, item: i)) }
+        }
+      } else {
+        for (i, item) in page.items.enumerated() where item.kind == "pin" {
+          if let net = item.net { endpoints[net, default: []].append(Target(page: p, item: i)) }
+        }
       }
     }
     placementsByReference = placements
     boardReferences = placements.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-    for (p, page) in model.pages.enumerated() {
-      for (i, it) in page.items.enumerated() where it.kind == "pin" {
-        if let net = it.net { endpoints[net, default: []].append(Target(page: p, item: i)) }
-      }
-    }
   }
   deinit { sqlite3_close(db) }
 
-  static func load(_ file: URL, root: URL? = nil, cacheAt: URL? = nil) throws -> Index {
+  var sourcesMatch: Bool { Self.sourcesMatch(model) }
+
+  private static func sourcesMatch(_ model: Schematic) -> Bool {
+    (model.fileTargets ?? [:]).allSatisfy { !Task.isCancelled && matchesFileTarget($0.key, $0.value) }
+      && model.files.allSatisfy { !Task.isCancelled && (try? digest($0.key)) == $0.value }
+  }
+
+  static func load(
+    _ file: URL, root: URL? = nil, cacheAt: URL? = nil, reader: DesignReader = DesignReader()
+  ) throws -> Index {
+    try Task.checkCancellation()
     let fm = FileManager.default
-    let bin = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent(
-      "schview-reader")
     let path = file.resolvingSymlinksInPath().standardizedFileURL.path
-    let dir =
-      cacheAt
-      ?? fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("SchView")
+    let dir = try cacheAt ?? fm.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil,
+                                    create: true).appendingPathComponent("SchView")
     try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-    let version = try digest(bin.path)
-    let key = fingerprint(
-      Data(["index-7", version, path, root?.path ?? ""].joined(separator: "\u{0}").utf8))
-    let target = dir.appendingPathComponent(key + ".sqlite")
-    if root == nil, let hit = readCached(target),
-      (hit.model.fileTargets ?? [:]).allSatisfy({ matchesFileTarget($0.key, $0.value) }),
-      hit.model.files.allSatisfy({ (try? digest($0.key)) == $0.value })
-    {
-      return hit
+    var cacheFile: URL?
+    guard let bin = DesignReader.executable else {
+      throw SchError(L10n.text("The reader exited unexpectedly."))
+    }
+    if root == nil {
+      let key = fingerprint(Data(["index-8", try digest(bin.path), path, ""].joined(separator: "\u{0}").utf8))
+      let target = dir.appendingPathComponent(key + ".sqlite")
+      if let hit = readCached(target, source: path) { return hit }
+      cacheFile = target
     }
 
-    let worker = Process()
-    let pipe = Pipe()
-    let errors = dir.appendingPathComponent(UUID().uuidString)
-    guard fm.createFile(atPath: errors.path, contents: nil) else {
-      throw SchError(L10n.text("Unable to create the reader log."))
-    }
-    defer { try? fm.removeItem(at: errors) }
-    let err = try FileHandle(forWritingTo: errors)
-    defer { try? err.close() }
-    worker.executableURL = bin
-    worker.arguments = (root.map { ["-root", $0.path] } ?? []) + ["-json-errors", "--", path]
-    worker.standardOutput = pipe
-    worker.standardError = err
-    try worker.run()
-    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-    worker.waitUntilExit()
-    guard worker.terminationStatus == 0 else {
-      let message = (try? Data(contentsOf: errors)).flatMap {
-        try? JSONDecoder().decode(ReaderMessage.self, from: $0)
-      }
-      throw SchError(
-        L10n.text("Unable to read %@", file.lastPathComponent) + "\n"
-          + (message?.localized() ?? L10n.text("The reader exited unexpectedly.")))
-    }
-    guard let model = try? Schematic.decode(data) else {
-      throw SchError(L10n.text("Invalid response from the schematic reader."))
-    }
-    guard !model.pages.isEmpty else {
-      throw SchError(L10n.text("No readable schematic sheets in this project."))
-    }
-    let temp = dir.appendingPathComponent(UUID().uuidString + ".sqlite")
+    try Task.checkCancellation()
+    let generation = UUID().uuidString
+    let temp = dir.appendingPathComponent(generation + ".sqlite")
     defer { try? fm.removeItem(at: temp) }
-    // A missing or relocated branch must be retried on reopen, including when the file appears later.
-    let cacheable = root == nil && model.pages.allSatisfy { $0.width > 0 }
+    var db = try createDatabase(at: cacheFile == nil ? ":memory:" : temp.path)
+    let model: Schematic
+    do {
+      var row: OpaquePointer?
+      defer { sqlite3_finalize(row) }
+      if cacheFile != nil {
+        let schema = """
+          CREATE TABLE generation(id TEXT NOT NULL);
+          INSERT INTO generation VALUES ('\(generation)');
+          CREATE TABLE model(data BLOB NOT NULL)
+          """
+        try check(sqlite3_exec(db, schema, nil, nil, nil))
+        try check(sqlite3_prepare_v2(db, "INSERT INTO model VALUES (?)", -1, &row, nil))
+      }
+      model = try reader.read(path, using: bin, root: root, logDirectory: dir) { chunk in
+        guard let row else { return }
+        try chunk.withUnsafeBytes { bytes in
+          defer { sqlite3_clear_bindings(row) }
+          try check(sqlite3_bind_blob64(row, 1, bytes.baseAddress, UInt64(bytes.count), nil))
+          try check(sqlite3_step(row), SQLITE_DONE)
+          try check(sqlite3_reset(row))
+        }
+      }
+    } catch {
+      sqlite3_close(db)
+      throw error
+    }
+    // Never publish a partial model or leave its searches tied to a removed file.
+    if cacheFile != nil, model.pages.contains(where: { $0.width == 0 }) {
+      sqlite3_close(db)
+      cacheFile = nil
+      db = try createDatabase(at: ":memory:")
+    }
+    let index = Index(db, model, cached: false)
+    try index.build()
+    guard let target = cacheFile else { return index }
+    try Task.checkCancellation()
+    try check(sqlite3_close(db))
+    index.db = nil
+    guard rename(temp.path, target.path) == 0 else {
+      throw SchError(L10n.text("Unable to save the SQLite cache."))
+    }
+    guard let published = readCached(target, source: path, reusing: (index, generation)) else {
+      throw SchError(L10n.text("Unable to open the new index."))
+    }
+    return published
+  }
+  private static func createDatabase(at path: String) throws -> OpaquePointer {
     var handle: OpaquePointer?
-    guard sqlite3_open(cacheable ? temp.path : ":memory:", &handle) == SQLITE_OK, let db = handle
-    else {
+    guard sqlite3_open(path, &handle) == SQLITE_OK, let db = handle,
+      sqlite3_exec(db, "BEGIN", nil, nil, nil) == SQLITE_OK else {
       sqlite3_close(handle)
       throw SchError(L10n.text("Unable to create the SQLite index."))
     }
-    let index = Index(db, model, cached: false)
-    try index.build(data)
-    if cacheable {
-      try index.check(sqlite3_close(db))
-      index.db = nil
-      guard rename(temp.path, target.path) == 0 else {
-        throw SchError(L10n.text("Unable to save the SQLite cache."))
-      }
-      guard let published = readCached(target, reusing: (index, data)) else {
-        throw SchError(L10n.text("Unable to open the new index."))
-      }
-      return published
-    }
-    return index
+    return db
   }
   private static func openReadOnly(_ file: URL) -> OpaquePointer? {
     var db: OpaquePointer?
@@ -138,61 +155,67 @@ final class Index {
     }
     return db
   }
-  private static func readCached(_ file: URL, reusing build: (index: Index, data: Data)? = nil) -> Index? {
+  private static func readCached(
+    _ file: URL, source: String, reusing build: (index: Index, generation: String)? = nil
+  ) -> Index? {
     guard let handle = openReadOnly(file) else { return nil }
+    // Another opener may have published its own database between rename and open.
+    if let build {
+      var stamp: OpaquePointer?
+      defer { sqlite3_finalize(stamp) }
+      if sqlite3_prepare_v2(handle, "SELECT id FROM generation", -1, &stamp, nil) == SQLITE_OK,
+        sqlite3_step(stamp) == SQLITE_ROW, let id = sqlite3_column_text(stamp, 0),
+        String(cString: id) == build.generation {
+        build.index.db = handle
+        return build.index
+      }
+    }
     var stmt: OpaquePointer?
     defer { sqlite3_finalize(stmt) }
-    guard sqlite3_prepare_v2(handle, "SELECT data FROM model", -1, &stmt, nil) == SQLITE_OK,
-      sqlite3_step(stmt) == SQLITE_ROW, let blob = sqlite3_column_blob(stmt, 0)
+    func next() throws -> Data? {
+      let status = sqlite3_step(stmt)
+      if status == SQLITE_DONE { return nil }
+      guard status == SQLITE_ROW, let blob = sqlite3_column_blob(stmt, 0) else { throw ModelStream.invalid }
+      return Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: blob),
+                  count: Int(sqlite3_column_bytes(stmt, 0)), deallocator: .none)
+    }
+    guard sqlite3_exec(handle, "SELECT term,p,i,field FROM terms LIMIT 0", nil, nil, nil) == SQLITE_OK,
+      sqlite3_prepare_v2(handle, "SELECT data FROM model ORDER BY rowid", -1, &stmt, nil) == SQLITE_OK,
+      let model = try? ModelStream.decode(next: next), !model.pages.isEmpty,
+      model.files[source] != nil || model.files.keys.contains(where: { matchesFileTarget(source, $0) }),
+      model.pages.allSatisfy({ $0.width > 0 && $0.height > 0 }),
+      sourcesMatch(model)
     else {
-      sqlite3_close_v2(handle)
-      return nil
-    }
-    let count = Int(sqlite3_column_bytes(stmt, 0))
-    // A concurrent opener can publish a different model between rename and open.
-    if let build, build.data.count == count,
-      build.data.withUnsafeBytes({ memcmp($0.baseAddress!, blob, count) == 0 })
-    {
-      build.index.db = handle
-      return build.index
-    }
-    guard let model = try? Schematic.decode(Data(bytes: blob, count: count)) else {
       sqlite3_close_v2(handle)
       return nil
     }
     return Index(handle, model, cached: build == nil)
   }
-  private func check(_ rc: Int32, _ wanted: Int32 = SQLITE_OK) throws {
+  private static func check(_ rc: Int32, _ wanted: Int32 = SQLITE_OK) throws {
     if rc != wanted { throw SchError(L10n.text("Index operation failed (SQLite %@).", String(rc))) }
   }
-  private func exec(_ sql: String) throws { try check(sqlite3_exec(db, sql, nil, nil, nil)) }
-  private func build(_ data: Data) throws {
-    try exec(
-      "BEGIN; CREATE TABLE model(data BLOB NOT NULL); CREATE TABLE terms(term TEXT NOT NULL, p INTEGER NOT NULL, i INTEGER NOT NULL, field INTEGER NOT NULL)"
-    )
-    var payload: OpaquePointer?
-    defer { sqlite3_finalize(payload) }
-    try check(sqlite3_prepare_v2(db, "INSERT INTO model VALUES (?)", -1, &payload, nil))
-    try data.withUnsafeBytes {
-      try check(sqlite3_bind_blob(payload, 1, $0.baseAddress, Int32($0.count), sqlCopy))
-    }
-    try check(sqlite3_step(payload), SQLITE_DONE)
+  private func exec(_ sql: String) throws { try Self.check(sqlite3_exec(db, sql, nil, nil, nil)) }
+  private func build() throws {
+    try Task.checkCancellation()
+    try exec("CREATE TABLE terms(term TEXT NOT NULL, p INTEGER NOT NULL, i INTEGER NOT NULL, field INTEGER NOT NULL)")
     var row: OpaquePointer?
     defer { sqlite3_finalize(row) }
-    try check(sqlite3_prepare_v2(db, "INSERT INTO terms VALUES(?,?,?,?)", -1, &row, nil))
+    try Self.check(sqlite3_prepare_v2(db, "INSERT INTO terms VALUES(?,?,?,?)", -1, &row, nil))
     for (p, page) in model.pages.enumerated() {
       let silk = Set((page.layers ?? []).filter(\.isSilkscreen).map(\.id))
       var wires = Set<Int>()
-      let aliases = Set(page.items.filter { $0.kind == "alias" }.compactMap(\.net))
+      let aliases = page.layers == nil
+        ? Set(page.items.lazy.filter { $0.kind == "alias" }.compactMap(\.net)) : []
       for (i, it) in page.items.enumerated() {
+        if i.isMultiple(of: 512) { try Task.checkCancellation() }
         func insert(_ value: String?, field: Int) throws {
           guard let term = value?.lowercased(), !term.isEmpty else { return }
           sqlite3_reset(row)
-          try check(sqlite3_bind_text(row, 1, term, -1, sqlCopy))
-          try check(sqlite3_bind_int64(row, 2, Int64(p)))
-          try check(sqlite3_bind_int64(row, 3, Int64(i)))
-          try check(sqlite3_bind_int(row, 4, Int32(field)))
-          try check(sqlite3_step(row), SQLITE_DONE)
+          try Self.check(sqlite3_bind_text(row, 1, term, -1, sqlCopy))
+          try Self.check(sqlite3_bind_int64(row, 2, Int64(p)))
+          try Self.check(sqlite3_bind_int64(row, 3, Int64(i)))
+          try Self.check(sqlite3_bind_int(row, 4, Int32(field)))
+          try Self.check(sqlite3_step(row), SQLITE_DONE)
         }
         var terms: [String?]
         switch it.kind {
@@ -208,7 +231,7 @@ final class Index {
           continue
         case "pad":
           try insert(it.number, field: BoardSearchType.pin.rawValue)
-          if it.ref != nil, it.number != nil { try insert(it.title, field: Self.qualifiedPinField) }
+          if let ref = it.ref, let number = it.number { try insert(ref + "." + number, field: Self.qualifiedPinField) }
           try insert(it.net.flatMap { model.nets[String($0)] }, field: BoardSearchType.net.rawValue)
           continue
         case "alias", "text": terms = [it.text]
@@ -228,14 +251,21 @@ final class Index {
   }
   func search(_ query: String, boardTypes: Set<BoardSearchType> = [.reference]) -> [Target] {
     let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    guard !q.isEmpty else { return [] }
+    guard !q.isEmpty, !q.utf8.contains(0) else { return [] }
     var results: [Target] = []
     var fields = [Self.schematicField]
     if model.pages.first?.layers != nil {
       if boardTypes.contains(.reference) {
-        let refs = boardReferences.filter { $0.lowercased().hasPrefix(q) }
-        let exact = refs.filter { $0.lowercased() == q }
-        results = (exact.isEmpty ? refs : exact).flatMap { placementsByReference[$0] ?? [] }
+        var exact: [Target] = []
+        for ref in boardReferences {
+          let name = ref.lowercased()
+          if name == q {
+            exact.append(contentsOf: placementsByReference[ref] ?? [])
+          } else if exact.isEmpty && name.hasPrefix(q) {
+            results.append(contentsOf: placementsByReference[ref] ?? [])
+          }
+        }
+        if !exact.isEmpty { results = exact }
       }
       fields = boardTypes.subtracting([.reference]).map(\.rawValue)
       if boardTypes.contains(.pin), q.contains(".") { fields.append(Self.qualifiedPinField) }
@@ -253,10 +283,14 @@ final class Index {
     var stmt: OpaquePointer?
     defer { sqlite3_finalize(stmt) }
     guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return results }
-    sqlite3_bind_text(stmt, 1, q, -1, sqlCopy)
+    guard sqlite3_bind_text(stmt, 1, q, -1, sqlCopy) == SQLITE_OK else { return results }
     let referenceHits = Set(results)
     while sqlite3_step(stmt) == SQLITE_ROW {
+      guard sqlite3_column_type(stmt, 0) == SQLITE_INTEGER,
+        sqlite3_column_type(stmt, 1) == SQLITE_INTEGER else { continue }
       let target = Target(page: Int(sqlite3_column_int64(stmt, 0)), item: Int(sqlite3_column_int64(stmt, 1)))
+      guard model.pages.indices.contains(target.page),
+        model.pages[target.page].items.indices.contains(target.item) else { continue }
       if !referenceHits.contains(target) { results.append(target) }
     }
     return results

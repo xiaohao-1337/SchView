@@ -31,7 +31,7 @@ struct SheetLabel {
     let rows = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map {
       CTLineCreateWithAttributedString(NSAttributedString(string: String($0), attributes: attrs))
     }
-    let width = rows.map { CTLineGetTypographicBounds($0, nil, nil, nil) }.max() ?? 0
+    let width = rows.lazy.map { CTLineGetTypographicBounds($0, nil, nil, nil) }.max() ?? 0
     let x = drawing.align == "center" ? -width / 2 : drawing.align == "right" ? -width : 0
     let lineHeight = ceil(font.ascender - font.descender + font.leading)
     var ink = CGRect.null
@@ -222,16 +222,18 @@ enum SheetLabelLayout {
       let local = grid.candidates(in: searchArea).filter {
         $0 != labelStart + i && obstacles[$0].bounds.intersects(searchArea)
       }
-      func score(_ box: CGRect, movement: CGFloat) -> (crossings: Int, cost: CGFloat) {
+      typealias Score = (crossings: Int, cost: CGFloat)
+      func score(_ box: CGRect, movement: CGFloat, limit: Score) -> Score {
         var crossings = 0
         var cost = movement
         for id in local {
           if obstacles[id].crossesInk(box) { crossings += 1 }
           cost += obstacles[id].cost(in: box)
+          if (crossings, cost) >= limit { return limit }
         }
         return (crossings, cost)
       }
-      var bestScore = score(label.bounds, movement: 0)
+      var bestScore = score(label.bounds, movement: 0, limit: (.max, .infinity))
       if bestScore.cost == 0 { continue }
       var bestOffset = CGPoint.zero
       var bestOverlap = bestScore.cost
@@ -245,7 +247,8 @@ enum SheetLabelLayout {
           let box = label.bounds.offsetBy(dx: delta.x, dy: delta.y)
           if inside && !paper.contains(box) { continue }
           let movement = hypot(delta.x, delta.y) / h
-          let candidate = score(box, movement: movement)
+          if bestScore.crossings == 0 && movement >= bestScore.cost { continue }
+          let candidate = score(box, movement: movement, limit: bestScore)
           if candidate < bestScore {
             bestScore = candidate
             bestOverlap = candidate.cost - movement

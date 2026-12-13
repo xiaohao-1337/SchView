@@ -9,6 +9,12 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/xiaohao-1337/SchView/releases/latest/download/SchView-macOS-universal.zip"><strong>下载 macOS 通用版</strong></a> ·
+  <a href="https://github.com/xiaohao-1337/SchView/releases">版本记录与校验值</a> ·
+  macOS 13 及以上 · Apple 芯片和 Intel Mac
+</p>
+
+<p align="center">
   <a href="#平时调板写驱动怎么用">使用场景</a> ·
   <a href="#pcb-查看优势">PCB 查看优势</a> ·
   <a href="#30-秒上手跟着示例走一遍">快速上手</a> ·
@@ -33,6 +39,8 @@
 
 ## 30 秒上手：跟着示例走一遍
 
+下载 Release 附件 `SchView-macOS-universal.zip`，解压后将 `SchView.app` 拖入“应用程序”。发布包采用本地临时签名，未经 Apple 公证。可用 `shasum -a 256 SchView-macOS-universal.zip` 核对发布页上的 SHA-256。
+
 打开 `SchView.app`，按 <kbd>⌘O</kbd> 就能载入 OrCAD 主 `.dsn` 或 Altium 工程 `.PrjPcb`；如果手头只有单张 Altium 图纸，直接打开 `.SchDoc` 也可以。多页工程记得保留子图原本的相对目录，万一碰到缺页，点 **定位子图目录** 补上即可。
 
 想先试试手感，可以用内置的 **Clay R6** 示例找一下充电使能信号的测试点：
@@ -45,17 +53,24 @@
 
 ### 日常看图顺手的小细节
 
+- **原理图与 PCB 分窗查看**：用 <kbd>⌘O</kbd> 同时选中 DSN 和 BRD，或在看图时再打开另一份文件。每个窗口保留各自的页码、缩放、搜索和选中位置。
+- **按网名直查连接**：在原理图中按 <kbd>⌘F</kbd> 输入完整网名。回车精确命中唯一网络时，右栏直接列出同网引脚；点击引脚跳页，按 <kbd>⌘[</kbd> 可恢复上一次的位置和网络端点。
 - **专注看图**：点 **只看图纸** 一键收起左右侧栏，按 <kbd>⌘0</kbd> 快速适配整页，点 **关闭文件** 清空当前窗口。
 - **来回跳转不迷路**：用 <kbd>⌘[</kbd> 返回刚才的位置和缩放比例，跨页核对两头很省心。
 - **融入 macOS**：画布跟随系统自动切换浅色 / 深色模式；界面默认随系统语言，也可以点地球图标随时切换简体中文或英文。
+
+“关闭文件”会释放当前图纸并保留窗口。按 <kbd>⌘Q</kbd> 或关闭最后一个窗口可退出应用。SchView 在本机保留磁盘索引，用于加快下次打开文件的速度。
 
 ## PCB 查看优势
 
 在 Mac 上按 <kbd>⌘O</kbd> 即可离线、只读打开 Cadence Allegro 原生 `.brd`。调板时，可以从驱动里的网络名、芯片的脚号或实物上的丝印开始，在板图上找到对应位置。
 
+在密集板图上放大查看时，拖动画布可保留当前网络高亮。自 0.1.2 起，4× 至不足 8× 的整像素平移在适用时复用上一帧，只补绘新露出的区域，松手后完整重绘。大文件按批读取，以减少加载时的临时内存。
+
 ### 在 Allegro PCB 上找器件和测试点
 
 - **按位号找器件。** 右栏的 **查找对象** 默认只勾选 **器件位号**。例如在 3588J V3 上输入 `j4`，唯一命中连接器 `J4`。点选结果或按回车，画布会将它居中并高亮。
+- **直接点焊盘查信号。** 对照丝印找到器件，单击焊盘，底栏会显示位号、脚号和网名。黄框标出选中焊盘，青色标出当前可见的同网焊盘。密集或重叠位置可在底栏改选，点击空白处清除高亮。
 - **按网络核对两端的焊盘。** 同一块板上，勾选 **网络** 并搜索 `UART2_TX_M0_DEBUG`，可分别定位芯片焊盘 `U2.P29` 和连接器焊盘 `J1.110`。已知脚号时可直接选 **引脚**，既支持单独脚号，也支持完整地址。用 <kbd>⌘[</kbd> 可返回刚才的位置和缩放比例。
 - **按丝印、标签或封装反查位置。** 可组合勾选 **丝印** 和 **其他文字与标签**，同名文字按位置分别列出。切换类型会保留关键词。勾选 **封装符号** 则可按封装名查找板上的实例。搜索覆盖隐藏层，点选结果会显示目标所在层和对象类型。
 
@@ -133,6 +148,26 @@ see the LICENSE file in this repository for the full text.
 
 This product includes software developed by Sri Panyam and contributors to
 the Agni project.
+
+docsite/static/designs/jetson-power.svg is rendered from the Antmicro baseboard for
+Jetson AGX Thor, Copyright (c) 2025-2026 Antmicro, licensed under the Apache License,
+Version 2.0. The board's design files are fetched into tools/samples/ and are not
+committed here, apart from three small cuts. readers/kicad/testdata/orient-jetson-caps.kicad_sch
+and orient-jetson-fet.kicad_sch each keep a few parts of one sheet (USB Debug, PD and Power),
+unchanged. examples/cross-probe-project/boards/jetson-cut keeps nineteen parts of those two sheets
+with the board's footprints and copper around them, cut by tools/kicadcut, which drops footprint
+artwork on the User layers and renames the board's nets to the cut schematic's.
+examples/cross-probe-project/boards/jetson-cut-odb/jetson-cut.odb.7z is that cut's board, exported
+by kicad-cli as an ODB++ job and packed by 7-Zip. All four are under the same copyright and licence.
+
+internal/geomath/earcut.go ports mapbox's earcut (https://github.com/mapbox/earcut) v3.2.4 to Go,
+and internal/geomath/testdata/earcut holds that release's test fixtures and expected.json,
+unchanged. Copyright (c) 2026, Mapbox, licensed under the ISC License, whose text is in
+internal/geomath/testdata/earcut/LICENSE and at the head of earcut.go.
+
+internal/geomath/testdata/jetson-plane-ring.json is one inner plane fill from kicad-cli's ODB++
+export of the same Antmicro Jetson AGX Thor baseboard, as one ring of points in nanometres, under
+the same copyright and licence.
 ```
 
 > 注：上游 `NOTICE` 另提及的 `jetson` 示例及 `earcut` 几何模块未引入 SchView。
@@ -314,6 +349,31 @@ the Agni project.
       of your accepting any such warranty or additional liability.
 
    END OF TERMS AND CONDITIONS
+
+   APPENDIX: How to apply the Apache License to your work.
+
+      To apply the Apache License to your work, attach the following
+      boilerplate notice, with the fields enclosed by brackets "[]"
+      replaced with your own identifying information. (Don't include
+      the brackets!)  The text should be enclosed in the appropriate
+      comment syntax for the file format. We also recommend that a
+      file or class name and description of purpose be included on the
+      same "printed page" as the copyright notice for easier
+      identification within third-party archives.
+
+   Copyright [yyyy] [name of copyright owner]
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
 ```
 
 </details>

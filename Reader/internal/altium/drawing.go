@@ -205,9 +205,10 @@ func (s *sheetBuilder) graphic(r record, c *component) error {
 		if r["RECORD"] == "12" {
 			ry = rx
 		}
-		a, _ := strconv.ParseFloat(r["STARTANGLE"], 64)
-		b, _ := strconv.ParseFloat(r["ENDANGLE"], 64)
-		if math.IsNaN(a) || math.IsNaN(b) || math.IsInf(a, 0) || math.IsInf(b, 0) {
+		a, errA := strconv.ParseFloat(r["STARTANGLE"], 64)
+		b, errB := strconv.ParseFloat(r["ENDANGLE"], 64)
+		if errA != nil && r["STARTANGLE"] != "" || errB != nil && r["ENDANGLE"] != "" ||
+			math.IsNaN(b-a) || math.IsInf(b-a, 0) {
 			return diagnostic.New("Invalid arc angle.")
 		}
 		span := math.Mod(b-a, 360)
@@ -215,7 +216,10 @@ func (s *sheetBuilder) graphic(r record, c *component) error {
 			span += 360
 		}
 		steps := max(2, int(math.Ceil(span/12)))
-		points = nil
+		points = make([]xy, 0, steps+1)
+		if math.Abs(a) > math.MaxFloat64/math.Pi {
+			a = math.Mod(a, 360)
+		}
 		for i := 0; i <= steps; i++ {
 			t := (a + span*float64(i)/float64(steps)) * math.Pi / 180
 			points = append(points, xy{p[0] + rx*math.Cos(t), p[1] - ry*math.Sin(t)})

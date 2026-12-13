@@ -173,3 +173,25 @@ func TestPropertiesAndManifest(t *testing.T) {
 		t.Fatalf("sparse zero-coordinate wire rejected: err=%v items=%d", err, len(s.Items))
 	}
 }
+
+func TestContactNearCellBoundary(t *testing.T) {
+	n := newNetworks(project{})
+	short, long, near, off, far := n.New(), n.New(), n.New(), n.New(), n.New()
+	w := wiring{
+		segments: []segment{{xy{-64, -10}, xy{-64, 10}, short}, {xy{-1e9, 64}, xy{1e9, 64}, long}},
+		contacts: []contact{{xy{-64 - contactTolerance/2, 0}, near}, {xy{-64 - contactTolerance*2, 1}, off}, {xy{0, 64}, far}},
+	}
+	w.attach(&schematic.Sheet{}, n)
+	if n.Root(near) != n.Root(short) || n.Root(off) == n.Root(short) || n.Root(far) != n.Root(long) {
+		t.Fatal("wire index changed contact tolerance or dropped a long wire")
+	}
+}
+
+func TestInvalidArcAngle(t *testing.T) {
+	s := sheetBuilder{Sheet: &schematic.Sheet{}}
+	for _, a := range []string{"NaN", "invalid", "-1e308"} {
+		if err := s.graphic(record{"RECORD": "12", "STARTANGLE": a, "ENDANGLE": "1e308"}, nil); err == nil {
+			t.Fatalf("accepted invalid arc span from %q", a)
+		}
+	}
+}

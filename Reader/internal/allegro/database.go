@@ -63,7 +63,13 @@ func decode(data block) (*database, error) {
 	if unit == 0 || unit >= len(milsPerUnit) || divisor == 0 {
 		return nil, diagnostic.New("Invalid PCB coordinates.")
 	}
-	db := &database{version: version, countsPerMil: float64(divisor) / milsPerUnit[unit], strings: map[int]string{}, records: map[int]block{}}
+	// Use the file length to bound allocation hints from the header.
+	recordCount := min(max(0, data.u32(20)-data.u32(0x194)), len(data)/48)
+	db := &database{
+		version: version, countsPerMil: float64(divisor) / milsPerUnit[unit],
+		strings: make(map[int]string, min(data.u32(0x194), len(data)/16)),
+		records: make(map[int]block, recordCount), order: make([]block, 0, recordCount),
+	}
 	db.placementLayout = v172
 	if version == 166 {
 		db.placementLayout = v166
@@ -131,6 +137,11 @@ var fixed17 = [...]int{
 	0x32: 84, 0x33: 80, 0x34: 36, 0x35: 124, 0x37: 428, 0x38: 52, 0x39: 60, 0x3a: 16,
 }
 
+var variableHeaders = [...]int{
+	3: 24, 0x1c: 46, 0x1d: 24, 0x1e: 24, 0x1f: 28, 0x21: 12,
+	0x27: 4, 0x2a: 4, 0x31: 24, 0x36: 20, 0x3b: 8, 0x3c: 16,
+}
+
 func (db *database) recordSize(b block, offset, constraintEnd int) (int, int, error) {
 	tag := b[0]
 	ext := 0
@@ -150,10 +161,10 @@ func (db *database) recordSize(b block, offset, constraintEnd int) (int, int, er
 		}
 		return n, 4, nil
 	}
-	header := map[byte]int{3: 24, 0x1c: 46, 0x1d: 24, 0x1e: 24, 0x1f: 28, 0x21: 12, 0x27: 4, 0x2a: 4, 0x31: 24, 0x36: 20, 0x3b: 8, 0x3c: 16}[tag]
-	if header == 0 {
+	if int(tag) >= len(variableHeaders) || variableHeaders[tag] == 0 {
 		return 0, 0, diagnostic.New("Unsupported Allegro record %@.", fmt.Sprintf("0x%02x", tag))
 	}
+	header := variableHeaders[tag]
 	if db.version == 166 && tag == 0x1c {
 		header = 52
 	}
